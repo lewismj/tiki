@@ -73,7 +73,6 @@ build-linux-embed/
 build-win-embed/
 build-windows/
 matches/
-tools/
 dist/
 
 # Match tools (fastchess, opening books) and results, see scripts/match.sh.
