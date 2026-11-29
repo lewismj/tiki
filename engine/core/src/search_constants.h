@@ -104,6 +104,8 @@ void init_lmr_table();
 #define LMR_CAPTURE_NOT_IMPROVING (-288) /* ...plus this when not improving...                               */
 #define LMR_CAPTURE_CHECK (-64)  /* ...less this when it gives check.                                        */
 #define LMR_TT_DEPTH 208         /* Both: less when the TT entry is at least as deep as the node.            */
+#define LMR_CORRECTION 17        /* Both: less by this per cp of the node's correction (its size: where the  */
+                                 /* network has been wrong, reduce less). Up to CORR_MAX * this, ~1 ply.     */
 #define LMR_DEEPER_MARGIN 51     /* A reduced move that beats alpha is re-searched a ply deeper when it      */
                                  /* also beats the best score by more than this (cp; 85)...                  */
 #define LMR_SHALLOWER_PER_PLY 6  /* ...a ply shallower when it's below best + new depth * this / 10 cp (1 per */

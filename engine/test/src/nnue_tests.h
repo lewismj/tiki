@@ -8,6 +8,7 @@ void test_nnue_feature_symmetry();
 void test_nnue_evaluate_known_value();
 void test_nnue_output_buckets();
 void test_nnue_rejects_other_versions();
+void test_nnue_rejects_large_skip_weights();
 void test_nnue_file_keeps_hidden_weight_order();
 void test_nnue_evaluate_colour_symmetric();
 void test_nnue_save_load_round_trip();
@@ -24,5 +25,6 @@ void test_datagen_output_format();
 void test_datagen_binary_matches_text();
 void test_datagen_binary_file();
 void test_datagen_deterministic();
+void test_quiet_filter();
 
 #endif

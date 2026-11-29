@@ -53,4 +53,13 @@ typedef struct {
 /* Plays the games and writes the positions to 'out', returns the number of positions written. */
 uint64_t datagen(FILE* out, const datagen_options_t* options);
 
+/**
+ * Datagen's quiet test for positions from elsewhere (training data without a next move): reads FENs
+ * from 'in', one per line, and writes a line to 'out' for each, "1" if the position is quiet and "0"
+ * if not. Quiet as datagen keeps a position: not in check, a legal move, and the best move of a search
+ * to 'depth' neither a capture nor a promotion, with a score short of mate. The searches share one
+ * TT and the history tables, as a game's moves do. Returns the number of lines read.
+ */
+uint64_t quiet_filter(FILE* in, FILE* out, int depth);
+
 #endif

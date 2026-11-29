@@ -180,3 +180,46 @@ uint64_t datagen(FILE* out, const datagen_options_t* options) {
     init_transposition_table(previous_mb ? previous_mb : DATAGEN_HASH_MB);
     return written;
 }
+
+/* Whether the position is quiet (quiet_filter in datagen.h). */
+static bool is_quiet_position(board_t* board, search_state_t* search_state, int depth) {
+    move_t moves[MOVE_BUFFER_SIZE];
+    if (in_check(board) || legal_moves(board, moves) == 0) return false;
+    limits_t limits;
+    clear_pv_table(search_state);
+    tt_new_search();
+    reset_time_control(&limits);
+    limits.depth = depth;
+    limits.quiet = true;
+    const move_t mv = find_best_move(board, search_state, &limits);
+    const int score = search_state->score;
+    return mv != 0 && !get_capture_flag(mv) && !get_promoted_piece(mv) && score < MATE_SCORE && score > -MATE_SCORE;
+}
+
+uint64_t quiet_filter(FILE* in, FILE* out, int depth) {
+    static board_t board;
+    static search_state_t search_state;
+    static char command[256];
+    char line[200];
+
+    const size_t previous_mb = (tt_size * sizeof(transposition_node_t)) >> 20;
+    init_transposition_table(DATAGEN_HASH_MB);
+    init_search_state(&search_state);
+
+    uint64_t lines = 0;
+    while (fgets(line, sizeof(line), in) != NULL) {
+        line[strcspn(line, "\r\n")] = '\0';
+        bool quiet = false;
+        if (line[0] != '\0') {
+            snprintf(command, sizeof(command), "position fen %s", line);
+            parse_position(command, &board, &search_state);
+            quiet = is_quiet_position(&board, &search_state, depth);
+        }
+        fputs(quiet ? "1\n" : "0\n", out);
+        lines++;
+    }
+    fflush(out);
+
+    init_transposition_table(previous_mb ? previous_mb : DATAGEN_HASH_MB);
+    return lines;
+}

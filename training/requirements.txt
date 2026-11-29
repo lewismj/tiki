@@ -1,5 +1,7 @@
 torch>=2.0
 numpy
+scipy
+pyarrow
 chess
 zstandard
 rich

@@ -70,6 +70,7 @@ int tune_lmr_capture_cut_node = LMR_CAPTURE_CUT_NODE_DEFAULT;
 int tune_lmr_capture_not_improving = LMR_CAPTURE_NOT_IMPROVING_DEFAULT;
 int tune_lmr_capture_check = LMR_CAPTURE_CHECK_DEFAULT;
 int tune_lmr_tt_depth = LMR_TT_DEPTH_DEFAULT;
+int tune_lmr_correction = LMR_CORRECTION_DEFAULT;
 int tune_lmr_deeper_margin = LMR_DEEPER_MARGIN_DEFAULT;
 int tune_pv_tt_move_min_root_depth = PV_TT_MOVE_MIN_ROOT_DEPTH_DEFAULT;
 int tune_alpha_improvement_min_depth = ALPHA_IMPROVEMENT_MIN_DEPTH_DEFAULT;
@@ -191,6 +192,7 @@ const tunable_t tunables[] = {
     { "LMR_CAPTURE_NOT_IMPROVING", &tune_lmr_capture_not_improving, -2048, 2048, 204.8, 0.002 },
     { "LMR_CAPTURE_CHECK", &tune_lmr_capture_check, -2048, 4096, 307.2, 0.002 },
     { "LMR_TT_DEPTH", &tune_lmr_tt_depth, -2048, 4096, 307.2, 0.002 },
+    { "LMR_CORRECTION", &tune_lmr_correction, 0, 48, 2.4, 0.002 },
     { "LMR_DEEPER_MARGIN", &tune_lmr_deeper_margin, 12, 120, 5.4, 0.002 },
     { "PV_TT_MOVE_MIN_ROOT_DEPTH", &tune_pv_tt_move_min_root_depth, 4, 16, 0.6, 0.002 },
     { "ALPHA_IMPROVEMENT_MIN_DEPTH", &tune_alpha_improvement_min_depth, 1, 6, 0.5, 0.002 },

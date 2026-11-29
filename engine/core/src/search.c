@@ -667,10 +667,12 @@ int ref_capture_class(const board_t* board, move_t mv) {
 /**
  * Late move reduction in 1/PLY_GRAIN ply, rounded to whole plies, not
  * yet limited to the new depth. 'move_number': the move's place among those made (1-based, > 1);
- * 'refutation': the TT, PV, killer or counter move (ordered at or above the counter move).
+ * 'refutation': the TT, PV, killer or counter move (ordered at or above the counter move); 'correction': the size
+ * of the node's correction (cp, eval_correction), how far the network has been off in positions like this one.
  */
 int lmr_reduction(int depth, int move_number, int ply, bool is_pv_node, bool cut_node, bool improving, bool gives_check,
-                  bool is_quiet, int stat, bool tt_capture, bool refutation, int capture_class, bool tt_deep) {
+                  bool is_quiet, int stat, bool tt_capture, bool refutation, int capture_class, bool tt_deep,
+                  int correction) {
     const int d = depth < LMR_TABLE_SIZE ? depth : LMR_TABLE_SIZE - 1;
     const int m = move_number < LMR_TABLE_SIZE ? move_number : LMR_TABLE_SIZE - 1;
     int r;
@@ -693,6 +695,7 @@ int lmr_reduction(int depth, int move_number, int ply, bool is_pv_node, bool cut
     }
     if (is_pv_node) r -= PLY_GRAIN * depth / (1 + ply + depth);
     if (tt_deep) r -= LMR_TT_DEPTH;
+    r -= LMR_CORRECTION * correction;
     return (r + PLY_GRAIN / 2) / PLY_GRAIN;
 }
 
@@ -1590,16 +1593,18 @@ static int negamax_node(int alpha,
     /* Not meaningful in check, every move is searched there anyway. The network's eval is taken
      * from the TT when it's there ('raw_eval', what's saved), corrected by the correction history
      * ('corrected_eval', learnt from below), then replaced by the TT score when its bound says the
-     * true score is on that side of it (adjusted_eval). */
+     * true score is on that side of it (adjusted_eval). The correction is looked up in check too: its
+     * size also sets how much late moves are reduced (lmr_reduction). */
     int raw_eval = TT_EVAL_NONE;
     int corrected_eval = -INF;
     int corr_idx[CORR_TABLES];
+    corr_indices(board, corr_idx);
+    const int correction = VERIFY_PLAIN ? 0 : correction_at(search_state, board->side, corr_idx);
     if (!in_check) {
         raw_eval = tt_hit && tt.eval != TT_EVAL_NONE ? tt.eval : evaluation(board, &search_state->nnue);
         /* A new position's eval is saved straight away, nodes pruned before their search keep it. */
         if (!tt_hit && !excluded_move) tt_save(board->hash, tt_none, 0, search_state->ply, 0, 0, raw_eval);
-        corr_indices(board, corr_idx);
-        corrected_eval = raw_eval + (VERIFY_PLAIN ? 0 : correction_at(search_state, board->side, corr_idx));
+        corrected_eval = raw_eval + correction;
     }
     const int static_eval = in_check ? -INF : VERIFY_PLAIN ? corrected_eval : adjusted_eval(corrected_eval, tt_hit ? &tt : NULL);
 
@@ -1920,7 +1925,7 @@ static int negamax_node(int alpha,
         if (!VERIFY_PLAIN && depth >= LMR_MIN_DEPTH && move_number > 1 && (!is_pv_node || is_quiet)) {
             reduction = lmr_reduction(depth, move_number, ply, is_pv_node, cut_node, loop_improving, side_in_check(board),
                                       is_quiet, stat, tt_capture, refutation, capture_class,
-                                      !excluded_move && tt_hit && tt.depth >= depth);
+                                      !excluded_move && tt_hit && tt.depth >= depth, abs(correction));
         }
         /* The TT move a ply deeper if it's singular, shallower if it isn't but beat beta (see above). */
         int new_depth = depth - 1 + (mv == tt_move ? extension : 0);

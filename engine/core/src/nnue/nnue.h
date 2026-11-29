@@ -9,9 +9,10 @@
 #include "../board.h"
 
 /**
- * Tiki's NNUE: HalfKAv2_hm features -> 512 x 2 accumulator -> pairwise products -> 512 -> 16 -> CReLU
- * -> 1, the 512 -> 16 -> 1 part (a layer stack) one of 32 chosen by the number of pieces on the board
- * and which sides have a queen.
+ * Tiki's NNUE: HalfKAv2_hm features -> 768 x 2 accumulator -> pairwise products -> 768 -> 16
+ * -> [CReLU, SqrCReLU] -> 32 -> [CReLU, SqrCReLU] -> 1 over both layers' activations, plus a skip from two of
+ * the first layer's sums. The part after the accumulator (a layer stack) is one of 32 chosen by the number of
+ * pieces on the board and which sides have a queen.
  * The trainer (training/tiki_nnue) implements the same features and quantisation, any change
  * here must be made there too (training/tests check the two agree).
  *
@@ -31,57 +32,87 @@
  *
  * Quantisation (what the trainer exports), for output bucket b:
  *   accumulator = ft_bias + sum of ft_weights rows for active features, int16, scale QA (255).
- *   in[i] = (x * y) >> 9 with x = clamp(acc[i], 0, QA), y = clamp(acc[i + 256], 0, QA), i < 256:
- *           the pairwise product of the accumulator's halves, 0..127 (scale QI = 127, rounded down), the side
- *           to move's 256 then the other side's.
- *   h[j] = clamp(l1_bias[b][j] + sum(in[i] * l1_w[b][j][i]), 0, QH) (CReLU, int8 weights scale QW = 64,
- *          QH = QI * QW = 8128 is 1.0).
- *   eval = (out_bias[b] + sum(h[j] * out_w[b][j])) * SCALE / (QH * QO). The division truncates (C).
- *          Output weights are int16 at scale QO = 2048 (the trainer clips them to 127 / 64, so they
- *          use up to +-4064): their rounding was the largest quantisation error at QW = 64.
- *   Float model: a = pairwise_f(acc / QA), h = CReLU_f(W1 a + b1), y = w2 . h + b2, eval = y * SCALE,
- *   with W1 = l1_w / QW, b1 = l1_bias / QH, w2 = out_w / QO, b2 = out_bias / (QH * QO).
+ *   in[i] = (x * y + 256) >> 9 with x = clamp(acc[i], 0, QA), y = clamp(acc[i + 384], 0, QA), i < 384:
+ *           the pairwise product of the accumulator's halves, 0..127 (scale QI = 127, rounded half up), the side
+ *           to move's 384 then the other side's.
+ *   h0[j] = l1_bias[b][j] + sum(in[i] * l1_w[b][j][i]), 16 sums (int8 weights scale QW = 64, QH = QI * QW
+ *           = 8128 is 1.0). Sums 14 and 15 (the skip's) use skip_w[b][j - 14][i] instead, int16 at the finer
+ *           scale QS = 1024, brought to QH by (sum + 8) >> 4 (rounded): their weights are small and also feed
+ *           the output directly, so int8 at QW rounded them too coarsely. The file's int8 rows 14 and 15 are
+ *           not used (the trainer writes zeros).
+ *   act(h): x = clamp(h, 0, QH), (x + 32) >> 6 (CReLU, 0..127) for every sum, then (x * x + 2^18) >> 19
+ *           (SqrCReLU, 0..126) for every sum: u8, 1.0 is 127 (QU), both rounded half up. Rounding (rather than
+ *           flooring, as Stockfish does) keeps the first layer's sums unbiased: the skip passes sums 14 and 15 to
+ *           the output unclamped, where the floors' bias was most of the quantisation error.
+ *   a0 = act(h0) (32), h1[j] = l2_bias[b][j] + sum(a0[i] * l2_w[b][j][i]) (32, int8 weights at QW), a1 = act(h1)
+ *   out = out_bias[b] + sum over the 96 of a0 ++ a1 times out_w[b][k] (int16 at QO = 2048, bias at QU * QO)
+ *   skip = h0[14] - h0[15]
+ *   eval = (out * 64 + skip * QO) * SCALE / (QH * QO), int64 (out / (QU QO) + skip / QH, as QH = QU * 64).
+ *          The division truncates (C).
+ *   Float model: a = pairwise_f(acc / QA), h0 = W1 a + b1, a0 = act_f(h0), a1 = act_f(W2 a0 + b2),
+ *   y = w3 . (a0 ++ a1) + b3 + h0[14] - h0[15], eval = y * SCALE, act_f(x) = clamp(x, 0, 1) ++ clamp(x, 0, 1)^2
+ *   * 127 / 128, with W1 = l1_w / QW (rows 14, 15: skip_w / QS), b1 = l1_bias / QH, W2 = l2_w / QW,
+ *   b2 = l2_bias / QH, w3 = out_w / QO, b3 = out_bias / (QU * QO).
+ *   The layers after the first are the same shape as Stockfish's (both activations of each layer, the output
+ *   reading every layer's, the skip from the first layer's last two sums), with a 16-wide first layer.
  *
- * File format (little endian), version 6:
- *   char magic[8] = "TIKINNUE", uint32 version, uint32 inputs, uint32 hidden,
+ * File format (little endian), version 9:
+ *   char magic[8] = "TIKINNUE", uint32 version, uint32 inputs (22528), uint32 hidden (768),
  *   int16 ft_weights[inputs][hidden] (row per feature), int16 ft_bias[hidden],
  *   int8 l1_weights[32][16][hidden] (per bucket and hidden unit, the side to move's inputs first),
- *   int32 l1_bias[32][16], int16 out_weights[32][16], int32 out_bias[32].
- * Version 5 is the same layout with the output layer at scale QW (out_w / 64, out_bias / (QH * 64));
- * the trainer's read_network converts one exactly (x 32). Earlier versions (1, 2: an output layer
- * straight from the accumulator; 3: PSQT; 4: a hidden layer on SCReLU inputs, never released) are a
- * different network. Only version 6 is loaded.
+ *   int32 l1_bias[32][16], int16 skip_weights[32][2][hidden] (units 14 and 15 at QS),
+ *   int8 l2_weights[32][32][32], int32 l2_bias[32][32], int16 out_weights[32][96], int32 out_bias[32].
+ * Earlier versions (8, 7: the same layer stack with PawnPairs features, 512 wide; 6: one hidden layer
+ * 512 -> 16 -> 1; 5 and older) are a different network. Only version 9 is loaded.
  */
 
 #define NNUE_KING_BUCKETS 32
 #define NNUE_PIECE_KINDS 11
 #define NNUE_PIECE_SQUARES (NNUE_PIECE_KINDS * 64)              /* 704   */
 #define NNUE_INPUTS (NNUE_KING_BUCKETS * NNUE_PIECE_SQUARES)    /* 22528 */
-#define NNUE_HIDDEN 512
+#define NNUE_HIDDEN 768
 #define NNUE_MAX_ACTIVE 32                                      /* One feature per piece. */
-#define NNUE_L1 16                                              /* Hidden layer width, per bucket. */
-#define NNUE_L1_INPUTS NNUE_HIDDEN                              /* 2 x 256 pairwise products */
+#define NNUE_L1 16                                              /* First hidden layer width, per bucket. */
+#define NNUE_L1_INPUTS NNUE_HIDDEN                              /* 2 x 384 pairwise products */
+#define NNUE_SKIP_PLUS 14                                       /* skip = h0[14] - h0[15] */
+#define NNUE_SKIP_MINUS 15
+#define NNUE_SKIP_UNITS 2                                       /* Units 14 and 15, int16 weights. */
+#define NNUE_L2 32                                              /* Second hidden layer width, per bucket. */
+#define NNUE_L2_INPUTS (2 * NNUE_L1)                            /* The first layer's two activations. */
+#define NNUE_OUT_INPUTS (2 * NNUE_L1 + 2 * NNUE_L2)             /* 96: both layers' activations. */
 #define NNUE_PIECE_BUCKETS 8
 #define NNUE_OUTPUT_BUCKETS (NNUE_PIECE_BUCKETS * 4)            /* 32 layer stacks */
 
 #define NNUE_QA 255
-#define NNUE_QI 127                                             /* Hidden layer inputs, 0..127. */
-#define NNUE_QW 64                                              /* Hidden layer weights. */
-#define NNUE_QH (NNUE_QI * NNUE_QW)                             /* Hidden activation 1.0, 8128. */
+#define NNUE_QI 127                                             /* First hidden layer inputs, 0..127. */
+#define NNUE_QW 64                                              /* Hidden layer weights (int8). */
+#define NNUE_QH (NNUE_QI * NNUE_QW)                             /* Hidden layer sum 1.0, 8128. */
+#define NNUE_QS 1024                                            /* The skip units' weights (int16). */
 #define NNUE_QO 2048                                            /* Output layer weights. */
+#define NNUE_QU 127                                             /* Hidden layer activations (u8), 1.0. */
 #define NNUE_SCALE 400
 
-#define NNUE_MAGIC "TIKINNUE"
-#define NNUE_VERSION 6
+/* The skip weights' largest magnitude a file may have, 127 * 16: the trainer clips them to 127 / 64 (2032 at QS).
+ * In memory each weight w is split as w = 16 h + l, h = (w + 8) >> 4 in -127..127 (int8, kept in the first layer's
+ * rows 14 and 15, so the first layer's pass sums it) and l in -8..7 (int8, nnue_net.skip_residual): the skip sum is
+ * 16 * (h's sum) + (l's sum), exactly. */
+#define NNUE_SKIP_WEIGHT_MAX (127 * 16)
 
-/* The weights and accumulators are 64 byte aligned (align, rows of 512 bytes), so no SIMD load
+#define NNUE_MAGIC "TIKINNUE"
+#define NNUE_VERSION 9
+
+/* The weights and accumulators are 64 byte aligned (align, rows of 1536 bytes), so no SIMD load
  * splits a cache line. */
 typedef struct {
     int16_t* ft_weights;                    /* [NNUE_INPUTS][NNUE_HIDDEN] */
     int16_t ft_bias[NNUE_HIDDEN] align;
     int8_t* l1_weights;                     /* In memory as nnue_l1_index (below), not the file's order */
     int32_t l1_bias[NNUE_OUTPUT_BUCKETS][NNUE_L1];
-    int16_t out_weights[NNUE_OUTPUT_BUCKETS][NNUE_L1];
+    int16_t* skip_weights;                  /* [NNUE_OUTPUT_BUCKETS][NNUE_SKIP_UNITS][NNUE_HIDDEN], as the file */
+    int8_t* skip_residual;                  /* The same shape: each weight less 16 times its part in l1_weights. */
+    int8_t* l2_weights;                     /* In memory as nnue_l2_index (below), not the file's order */
+    int32_t l2_bias[NNUE_OUTPUT_BUCKETS][NNUE_L2];
+    int16_t out_weights[NNUE_OUTPUT_BUCKETS][NNUE_OUT_INPUTS];
     int32_t out_bias[NNUE_OUTPUT_BUCKETS];
 } nnue_network_t;
 
@@ -94,6 +125,17 @@ typedef struct {
 static inline size_t nnue_l1_index(int bucket, int unit, int input) {
     return (((size_t) bucket * (NNUE_L1_INPUTS / 4) + (size_t) (input / 4)) * NNUE_L1 + (size_t) unit) * 4 +
            (size_t) (input % 4);
+}
+
+/* The same for the second hidden layer: by group of 4 inputs, the 32 units' 4 weights each (128 bytes). */
+static inline size_t nnue_l2_index(int bucket, int unit, int input) {
+    return (((size_t) bucket * (NNUE_L2_INPUTS / 4) + (size_t) (input / 4)) * NNUE_L2 + (size_t) unit) * 4 +
+           (size_t) (input % 4);
+}
+
+/* Where skip unit 'unit' (0 for sum 14, 1 for sum 15)'s weight for 'input' of 'bucket' is in nnue_net.skip_weights. */
+static inline size_t nnue_skip_index(int bucket, int unit, int input) {
+    return ((size_t) bucket * NNUE_SKIP_UNITS + (size_t) unit) * NNUE_HIDDEN + (size_t) input;
 }
 
 typedef struct {
@@ -157,6 +199,10 @@ int nnue_active_features(const board_t* board, colour perspective, int* features
 
 /* Allocates (zeroed) weights, so a network can be built in code (tests). */
 bool nnue_allocate(void);
+
+/* After setting nnue_net.skip_weights in code (tests): splits them into the first layer's rows 14 and 15 and
+ * nnue_net.skip_residual (NNUE_SKIP_WEIGHT_MAX), as loading does. Every weight must be within the limit. */
+void nnue_split_skip_weights(void);
 void nnue_free(void);
 
 /* Loads / saves the file format above. Load returns false on any mismatch, keeping the current network. */

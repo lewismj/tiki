@@ -15,7 +15,12 @@ from tiki_nnue.data import collate, parse_line
 from tiki_nnue.export import dequantise, export, quantise, quantised_eval, read_network, write_network
 from tiki_nnue.features import (OUTPUT_BUCKETS, bucket_of_features, output_bucket, parse_fen, piece_bucket,
                                 position_bucket)
-from tiki_nnue.model import FT_CLIP, HIDDEN, L1, L1_CLIP, OUT_CLIP, QA, QH, QI, QO, QW, SCALE, TikiNNUE, loss_fn
+from tiki_nnue.features import INPUTS
+from tiki_nnue.model import (FT_CLIP, HIDDEN, L1, L1_CLIP, L2, OUT_CLIP, OUT_INPUTS, QA, QH, QI, QS, QW, SCALE, SKIP,
+                             SQR_SCALE, TikiNNUE, loss_fn)
+
+NETWORK_KEYS = ("ft_weights", "ft_bias", "l1_weights", "l1_bias", "skip_weights", "l2_weights", "l2_bias",
+                "out_weights", "out_bias")
 
 FENS = [
     "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
@@ -62,18 +67,39 @@ def randomise(model, seed=5):
         model.l1.bias.normal_(0.0, 0.3)
         model.l1_shared.weight.normal_(0.0, 0.05)
         model.l1_shared.bias.fill_(0.3)
-        model.out.weight.normal_(0.0, 0.5)
-        model.out.bias.normal_(0.0, 0.3)
+        model.l2_weight.normal_(0.0, 0.3)
+        model.l2_bias.normal_(0.3, 0.3)
+        model.out_weight.normal_(0.0, 0.5)
+        model.out_bias.normal_(0.0, 0.3)
     model.clip_weights()
     return model
 
 
+def stack_by_hand(model, a, b):
+    """The layer stack of bucket 'b' on the hidden layer inputs 'a' (one position), written out."""
+    def act(x):
+        c = torch.clamp(x, 0.0, 1.0)
+        return torch.cat([c, c * c * SQR_SCALE])
+    h0 = model.l1_weights()[b] @ a + model.l1_biases()[b]
+    a0 = act(h0)
+    a1 = act(model.l2_weight[b] @ a0 + model.l2_bias[b])
+    return torch.cat([a0, a1]) @ model.out_weight[b] + model.out_bias[b] + h0[SKIP[0]] - h0[SKIP[1]]
+
+
+def quantised_activations(x):
+    """activations as the engine computes them on a dequantised sum (a multiple of 1 / QH): the sum
+    clamped to 0..QH, then (x + 32) >> 6 and (x * x + 2^18) >> 19, as fractions of 127."""
+    q = torch.round(torch.clamp(x.double(), 0.0, 1.0) * QH)
+    out = torch.cat([torch.floor((q + 32) / 64), torch.floor((q * q + 2 ** 18) / 2 ** 19)], dim=-1) / 127
+    return out.to(x.dtype)
+
+
 def quantised_pairwise(acc):
     """pairwise as the engine computes it on a dequantised accumulator (an exact multiple of 1 / QA):
-    (x * y) >> 9 of the clamped halves, as a fraction of QI."""
+    (x * y + 256) >> 9 of the clamped halves, as a fraction of QI."""
     clamped = torch.round(torch.clamp(acc, 0.0, 1.0) * QA)
     half = acc.shape[1] // 2
-    return torch.floor((clamped[:, :half] * clamped[:, half:]) / 512) / QI
+    return torch.floor((clamped[:, :half] * clamped[:, half:] + 256) / 512) / QI
 
 
 class ModelTests(unittest.TestCase):
@@ -124,7 +150,7 @@ class ModelTests(unittest.TestCase):
         changed = fen_bucket(FENS[2])           # No other position shares it.
         self.assertEqual(1, [fen_bucket(fen) for fen in FENS].count(changed))
         with torch.no_grad():
-            model.out.bias[changed] += 0.5
+            model.out_bias[changed] += 0.5
         for fen, a, b in zip(FENS, before, evaluate(model, FENS)):
             if fen_bucket(fen) == changed:
                 self.assertAlmostEqual(a + 0.5 * SCALE, b, places=2)
@@ -145,7 +171,9 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(0.0, self.model.l1.weight.abs().max().item())
         self.assertEqual(0.0, self.model.l1.bias.abs().max().item())
         for b in range(OUTPUT_BUCKETS):
-            torch.testing.assert_close(self.model.out.weight[b], self.model.out.weight[0])
+            torch.testing.assert_close(self.model.l2_weight[b], self.model.l2_weight[0])
+            torch.testing.assert_close(self.model.l2_bias[b], self.model.l2_bias[0])
+            torch.testing.assert_close(self.model.out_weight[b], self.model.out_weight[0])
         batch = collate([parse_line(f"{FENS[1]} | 0 | 0.5")])
         with torch.no_grad():
             outputs = [self.model(*batch[:4], torch.tensor([b])).item() for b in range(OUTPUT_BUCKETS)]
@@ -169,9 +197,8 @@ class ModelTests(unittest.TestCase):
             return torch.clamp(acc[0, :HIDDEN // 2], 0, 1) * torch.clamp(acc[0, HIDDEN // 2:], 0, 1)
         a = torch.cat([pairs(us), pairs(them)])
         b = int(batch[4][0])
-        h = torch.clamp(weights[b] @ a + biases[b], 0.0, 1.0)
-        expected = (h @ model.out.weight[b] + model.out.bias[b]).item()
         with torch.no_grad():
+            expected = stack_by_hand(model, a, b).item()
             self.assertAlmostEqual(expected, model(*batch[:5]).item(), places=5)
 
     def test_clip_limits_the_sums(self):
@@ -182,11 +209,15 @@ class ModelTests(unittest.TestCase):
             self.model.l1_shared.weight.normal_(0.0, 2.0)
             self.model.l1.weight[5, 7] = 0.25
             self.model.l1_shared.weight[5, 7] = 0.5
-            self.model.out.weight.normal_(0.0, 5.0)
+            self.model.l2_weight.normal_(0.0, 5.0)
+            self.model.out_weight.normal_(0.0, 5.0)
         self.model.clip_weights()
         self.assertLessEqual(self.model.l1_weights().abs().max().item(), L1_CLIP + 1e-6)
         self.assertLessEqual(self.model.l1_shared.weight.abs().max().item(), L1_CLIP + 1e-6)
-        self.assertLessEqual(self.model.out.weight.abs().max().item(), OUT_CLIP + 1e-6)
+        self.assertLessEqual(self.model.l2_weight.abs().max().item(), L1_CLIP + 1e-6)
+        self.assertLessEqual(self.model.out_weight.abs().max().item(), OUT_CLIP + 1e-6)
+        # The skip rows at QS stay within the engine's limit (nnue.h NNUE_SKIP_WEIGHT_MAX, 127 * 16 = 2032).
+        self.assertLessEqual(round(L1_CLIP * QS), 127 * 16)
         self.assertAlmostEqual(0.75, self.model.l1_weights()[0, 5, 7].item(), places=6)
         quantise(self.model)        # In range for int8 / int16.
 
@@ -196,7 +227,7 @@ class ModelTests(unittest.TestCase):
             path = os.path.join(directory, "net.nnue")
             write_network(network, path)
             loaded = read_network(path)
-        for key in ("ft_weights", "ft_bias", "l1_weights", "l1_bias", "out_weights", "out_bias"):
+        for key in NETWORK_KEYS:
             self.assertEqual(network[key].dtype, loaded[key].dtype, key)
             np.testing.assert_array_equal(network[key], loaded[key])
 
@@ -212,57 +243,64 @@ class ModelTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "version 2"):
                 read_network(path)
 
-    def test_version_5_converts_exactly(self):
-        """A version 5 network (the output layer at QW) reads as version 6 with that layer times QO / QW, the
-        same evaluations, and writes back as version 6. Values that wouldn't fit are an error."""
-        import tiki_nnue.export as export_module
-        model = randomise(TikiNNUE(factoriser=True))
-        v5 = dict(quantise(model))
-        v5["out_weights"] = np.rint(model.out.weight.detach().double().numpy() * QW).astype(np.int16)
-        v5["out_bias"] = np.rint(model.out.bias.detach().double().numpy() * QH * QW).astype(np.int32)
+    def test_one_hidden_layer_and_pawn_pair_versions_are_rejected(self):
+        """Versions 6 (one hidden layer) and 7, 8 (PawnPairs) are a different network: refused, not misread."""
+        network = quantise(self.model)
         with tempfile.TemporaryDirectory() as directory:
-            old, new = os.path.join(directory, "v5.nnue"), os.path.join(directory, "v6.nnue")
-            write_network(v5, old)
-            with open(old, "r+b") as file:
-                file.seek(8)
-                file.write(struct.pack("<I", 5))
-            converted = read_network(old)
-            np.testing.assert_array_equal(v5["out_weights"].astype(np.int32) * (QO // QW), converted["out_weights"])
-            np.testing.assert_array_equal(v5["out_bias"].astype(np.int64) * (QO // QW), converted["out_bias"])
-            for key in ("ft_weights", "ft_bias", "l1_weights", "l1_bias"):
-                np.testing.assert_array_equal(v5[key], converted[key])
-            with mock.patch.object(export_module, "QO", QW):     # Version 5's formula.
-                before = [quantised_eval(v5, fen) for fen in FENS + FLIPPED]
-            self.assertEqual(before, [quantised_eval(converted, fen) for fen in FENS + FLIPPED])
+            path = os.path.join(directory, "net.nnue")
+            write_network(network, path)
+            for version in (6, 7, 8):
+                with open(path, "r+b") as file:
+                    file.seek(8)
+                    file.write(struct.pack("<I", version))
+                with self.assertRaisesRegex(ValueError, f"version {version}"):
+                    read_network(path)
 
-            write_network(converted, new)
-            with open(new, "rb") as file:
-                self.assertEqual(6, struct.unpack_from("<I", file.read(12), 8)[0])
-            np.testing.assert_array_equal(converted["out_weights"], read_network(new)["out_weights"])
-
-            v5["out_weights"][0, 0] = 1024          # 1024 * 32 is past int16.
-            write_network(v5, old)
-            with open(old, "r+b") as file:
-                file.seek(8)
-                file.write(struct.pack("<I", 5))
-            with self.assertRaisesRegex(ValueError, "doesn't fit"):
-                read_network(old)
+    def test_skip_rows_exported_at_qs(self):
+        """The skip rows (SKIP, 14 and 15 of l1) go to skip_weights at QS (int16), their int8 rows are zeros;
+        the rest of l1 is at QW. dequantise puts them back."""
+        model = randomise(TikiNNUE(factoriser=True))
+        network = quantise(model)
+        l1 = model.l1_weights().detach().double().numpy()
+        self.assertEqual((OUTPUT_BUCKETS, 2, HIDDEN), network["skip_weights"].shape)
+        self.assertEqual(np.int16, network["skip_weights"].dtype)
+        np.testing.assert_array_equal(np.rint(l1[:, list(SKIP), :] * QS).astype(np.int16), network["skip_weights"])
+        self.assertEqual(0, np.abs(network["l1_weights"][:, list(SKIP), :]).max())
+        others = [u for u in range(L1) if u not in SKIP]
+        np.testing.assert_array_equal(np.rint(l1[:, others, :] * QW).astype(np.int8), network["l1_weights"][:, others, :])
+        # The finer scale is used: some skip weights aren't multiples of QS / QW = 16.
+        self.assertTrue((network["skip_weights"] % 16 != 0).any())
+        back = dequantise(network).l1_weights().detach().double().numpy()
+        np.testing.assert_allclose(back[:, list(SKIP), :], network["skip_weights"] / QS)
+        # A skip sum rounds half up to QH (floor of (s + 8) / 16), as the engine.
+        from tiki_nnue.export import first_layer
+        a = np.zeros(HIDDEN, dtype=np.int64)
+        a[0] = 1
+        test = {key: value.copy() for key, value in network.items()}
+        test["l1_bias"][:] = 0
+        test["skip_weights"][0, 0, 1:] = 0
+        for weight, expected in ((8, 1), (7, 0), (-8, 0), (-9, -1), (24, 2), (-24, -1), (-25, -2)):
+            test["skip_weights"][0, 0, 0] = weight
+            self.assertEqual(expected, first_layer(test, a, 0)[SKIP[0]], weight)
 
     def test_quantised_matches_float(self):
         """The integer evaluation is the float model's on the quantised weights: exactly the same
-        computation once the hidden layer inputs are rounded as the engine rounds them (only the final
-        division truncates, under 1cp), and close to the float model without that rounding. Catches
-        QA / QI / QW / QH / QO / SCALE mistakes."""
+        computation once the hidden layers' inputs and activations are rounded as the engine rounds them
+        (only the final division truncates, and the skip sums' rounding to 1 / QH, under 1cp), and close to the
+        float model without that rounding. Catches QA / QI / QW / QH / QS / QO / SCALE and activation mistakes."""
         for factoriser in (False, True):
             network = quantise(randomise(TikiNNUE(factoriser=factoriser)))
             float_model = dequantise(network)
-            with mock.patch.object(model_module, "pairwise", quantised_pairwise):
+            with mock.patch.object(model_module, "pairwise", quantised_pairwise), \
+                 mock.patch.object(model_module, "activations", quantised_activations):
                 exact = evaluate(float_model, FENS + FLIPPED)
             plain = evaluate(float_model, FENS + FLIPPED)
             for fen, a, b in zip(FENS + FLIPPED, exact, plain):
                 integer = quantised_eval(network, fen)
                 self.assertLess(abs(integer - a), 1.01, fen)
-                self.assertLess(abs(integer - b), 15, fen)
+                # Without the rounding: the first layer's inputs and both hidden layers' activations are rounded
+                # to 1/127 steps, up to ~27 cp on these large random weights (evals of thousands of cp).
+                self.assertLess(abs(integer - b), 30, fen)
 
     def test_quantised_close_to_trained_model(self):
         """Quantising (hidden weights to 1/64, output weights to 1/2048, the pairwise inputs to 1/127) keeps the evaluation in the same
@@ -271,21 +309,23 @@ class ModelTests(unittest.TestCase):
         model = randomise(TikiNNUE(factoriser=True))
         network = quantise(model)
         for fen, expected in zip(FENS, evaluate(model, FENS)):
-            self.assertLess(abs(quantised_eval(network, fen) - expected), 60, fen)
+            self.assertLess(abs(quantised_eval(network, fen) - expected), 90, fen)
 
     def test_hidden_inputs_fit_u8_and_int16_pairs(self):
-        """The engine's inputs: pairwise products of the clamped halves, 0..127 (u8), 0 when either value
+        """The engine's inputs: pairwise products of the clamped halves, rounded, 0..127 (u8), 0 when either value
         is; weights int8, and a pair of products fits int16 (_mm256_maddubs_epi16 saturates)."""
         from tiki_nnue.export import hidden_inputs
         values = np.arange(-300, 300)
         inputs = hidden_inputs(np.concatenate([values, values[::-1]]))
         self.assertEqual(600, len(inputs))
         self.assertEqual(0, inputs.min())
-        np.testing.assert_array_equal([127, 0, 0, 63, 32, 0], hidden_inputs(np.array([QA, 0, -5, 255, 128, 3,
-                                                                                  QA, 200, QA, 128, 128, 1])))
+        # 255 * 128 / 512 = 63.75 rounds to 64, 128 * 128 / 512 = 32, 127 * 255 / 512 = 63.25 rounds to 63, and
+        # 3 * 1 / 512 to 0.
+        np.testing.assert_array_equal([127, 0, 0, 64, 32, 0, 63], hidden_inputs(np.array([QA, 0, -5, 255, 128, 3, 127,
+                                                                                    QA, 200, QA, 128, 128, 1, 255])))
         self.assertEqual(127, int(hidden_inputs(np.array([400, 400]))[0]))
         self.assertLessEqual(2 * 127 * 128, 32767)
-        self.assertLessEqual(QA << 7, 32767)             # The engine's mulhi(x << 7, y): x << 7 in int16.
+        self.assertLessEqual(QA << 6, 32767)             # The engine's mulhrs(x << 6, y): x << 6 in int16.
         self.assertEqual(QH, QI * QW)
 
     def test_training_reduces_loss(self):
@@ -371,7 +411,8 @@ class ModelTests(unittest.TestCase):
             self.assertEqual(file_size(256), os.path.getsize(path))
             self.assertNotEqual(256, HIDDEN)
             loaded = read_network(path)
-        self.assertEqual((22528, 256), loaded["ft_weights"].shape)
+        self.assertEqual((INPUTS, 256), loaded["ft_weights"].shape)
+        self.assertEqual((OUTPUT_BUCKETS, 2, 256), loaded["skip_weights"].shape)
         self.assertEqual((OUTPUT_BUCKETS, L1, 256), loaded["l1_weights"].shape)
         for fen in FENS:
             self.assertEqual(quantised_eval(network, fen), quantised_eval(loaded, fen))
@@ -382,15 +423,15 @@ class ModelTests(unittest.TestCase):
             export(self.model, path)
             with open(path, "rb") as file:
                 self.assertEqual(b"TIKINNUE", file.read(8))
-                self.assertEqual((6, 22528, HIDDEN), struct.unpack("<III", file.read(12)))
+                self.assertEqual((9, INPUTS, HIDDEN), struct.unpack("<III", file.read(12)))
             self.assertEqual(file_size(HIDDEN), os.path.getsize(path))
 
 
 def file_size(hidden):
-    """header + ft weights and bias (int16) + per bucket: l1 weights (int8) and biases (int32), output
-    weights (int16) and bias (int32)."""
-    return (20 + 2 * (22528 * hidden + hidden) +
-            OUTPUT_BUCKETS * (L1 * hidden + 4 * L1 + 2 * L1 + 4))
+    """header + ft weights and bias (int16) + per bucket: l1 weights (int8) and biases (int32), the skip rows
+    (int16), l2 weights (int8) and biases (int32), output weights (int16) and bias (int32)."""
+    return (20 + 2 * (INPUTS * hidden + hidden) +
+            OUTPUT_BUCKETS * (L1 * hidden + 4 * L1 + 2 * 2 * hidden + L2 * 2 * L1 + 4 * L2 + 2 * OUT_INPUTS + 4))
 
 
 class FactoriserTests(unittest.TestCase):
@@ -408,8 +449,10 @@ class FactoriserTests(unittest.TestCase):
             plain.l1.bias.copy_(self.model.l1.bias)
             plain.l1_shared.weight.copy_(self.model.l1_shared.weight)
             plain.l1_shared.bias.copy_(self.model.l1_shared.bias)
-            plain.out.weight.copy_(self.model.out.weight)
-            plain.out.bias.copy_(self.model.out.bias)
+            plain.l2_weight.copy_(self.model.l2_weight)
+            plain.l2_bias.copy_(self.model.l2_bias)
+            plain.out_weight.copy_(self.model.out_weight)
+            plain.out_bias.copy_(self.model.out_bias)
         return plain
 
     def test_starts_as_unfactorised(self):
@@ -438,7 +481,7 @@ class FactoriserTests(unittest.TestCase):
         """The exported net is an ordinary one, the same as exporting the folded model."""
         network = quantise(self.model)
         folded = quantise(self.folded())
-        for key in ("ft_weights", "ft_bias", "l1_weights", "l1_bias", "out_weights", "out_bias"):
+        for key in NETWORK_KEYS:
             np.testing.assert_array_equal(folded[key], network[key])
 
     def test_clip_limits_the_sums(self):
@@ -501,8 +544,12 @@ class FactoriserTests(unittest.TestCase):
         # One whose hidden layer has another number of inputs (format 4's SCReLU inputs): also clear.
         wider = dict(plain)
         wider["l1.weight"] = torch.zeros(OUTPUT_BUCKETS * L1, 2 * HIDDEN)
-        with self.assertRaisesRegex(ValueError, "hidden layer has 1024 inputs"):
+        with self.assertRaisesRegex(ValueError, f"hidden layer has {2 * HIDDEN} inputs"):
             load_model(TikiNNUE(), wider, parser.parse_args([]), parser)
+        # One of the one-hidden-layer network (format 6): also clear.
+        one_layer = {key: value for key, value in plain.items() if not key.startswith(("l2", "out"))}
+        with self.assertRaisesRegex(ValueError, "another layer stack"):
+            load_model(TikiNNUE(), one_layer, parser.parse_args([]), parser)
 
     def test_init_takes_only_the_weights(self):
         """--init starts from a checkpoint's weights (its optimiser and schedule are left out), with the

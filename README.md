@@ -10,23 +10,19 @@ A UCI chess engine in C (C23) with its own NNUE evaluation, for Linux, and Windo
 
 Not on a rating list yet. Gauntlets with one thread each, UHO openings.
 
-So, at bullet, currently (as of 14-Nov-26) Tiki is, very roughly, about level with Eleanor (75 on CCRL Blitz), and above Leorik.
+As of 29-Nov-26, Tiki is a little ahead of Eleanor 4.1 (3589, 80th on CCRL Blitz).
 
-| Opponent     | Time control (s)           | Build and network                   | Games | Score | Elo       |
-| ------------ | -------------------------- | ----------------------------------- | ----- | ----- | --------- |
-| Eleanor 4.1  | 8+0.08                     | 8 Nov 2026, `tiki-2026-11-08.nnue`  | 300   | 46.5% | -24 ± 22  |
-| Eleanor 4.1  | 8+0.08                     | 14 Nov 2026, `tiki-2026-11-14.nnue` | 300   | 53.5% | +24 ± 25  |
-| Leorik 3.2.1 | 90+0.75 (about CCRL Blitz) | 8 Nov 2026, `tiki-2026-11-08.nnue`  | 60    | 60.0% | +70 ± 49  |
-| Leorik 3.2.1 | 8+0.08                     | 14 Nov 2026, `tiki-2026-11-14.nnue` | 300   | 65.0% | +108 ± 27 |
-| Leorik 3.2.1 | 8+0.08                     | 21 Nov 2026, `tiki-2026-11-21.nnue` | 300   | 67.8% | +129 ± 25 |
+| Opponent    | Time control (s) | Build and network                   | Games | Score | Elo      |
+| ----------- | ---------------- | ----------------------------------- | ----- | ----- | -------- |
+| Eleanor 4.1 | 40+0.4           | 29 Nov 2026, `tiki-2026-11-29.nnue` | 300   | 55.5% | +38 ± 23 |
 
 ## Network
 
 ```text
-HalfKAv2_hm (22528) -> 512 x 2 -> pairwise products (256 x 2) -> [16 -> CReLU -> 1] x 32 layer stacks
+HalfKAv2_hm (22528) -> 768 x 2 -> pairwise products (384 x 2) -> [16 -> CReLU, SqrCReLU -> 32 -> CReLU, SqrCReLU -> 1] x 32 layer stacks
 ```
 
-The accumulator's halves are multiplied pairwise into 512 inputs for a small hidden layer, one of 32 layer stacks chosen by the number of pieces and which sides have a queen. Trained with tiki's own PyTorch trainer on 2.34B positions from Lichess games between players rated 2000+, labelled with Lichess's Stockfish evaluations and the game results. There's no hand-crafted evaluation. See
+The accumulator's halves are multiplied pairwise into 768 inputs for two small hidden layers (the same shape as Stockfish's after its first), one of 32 layer stacks chosen by the number of pieces and which sides have a queen. Trained with tiki's own PyTorch trainer on 2.34B positions from Lichess games between players rated 2000+, labelled with Lichess's Stockfish evaluations and the game results. There's no hand-crafted evaluation. See
 [docs/nnue.md](docs/nnue.md).
 
 ## Features
@@ -78,6 +74,7 @@ Any UCI GUI or tester can run `tiki` (`tiki.exe`) directly.
 | `tiki bench [depth]`                         | fixed benchmark: node count (a signature of the search and network) and speed          |
 | `tiki datagen <file> [games] [depth] [seed]` | self-play training data: the trainer's binary format for a `.bin` file, text otherwise |
 | `tiki nnue-eval <net> <fen>`                 | a network's evaluation of a position                                                   |
+| `tiki quiet [depth]`                         | datagen's quiet test for FENs on stdin: `1` (quiet) or `0` per line, default depth 4    |
 
 ## Documentation
 
@@ -87,6 +84,7 @@ Any UCI GUI or tester can run `tiki` (`tiki.exe`) directly.
 | [docs/building.md](docs/building.md)   | build options, Windows, OpenBench's `make`, releases                                     |
 | [docs/testing.md](docs/testing.md)     | bench, SPRTs and gauntlets, OpenBench and SPSA tuning                                    |
 | [docs/nnue.md](docs/nnue.md)           | the network, its data and training (details in [training/README.md](training/README.md)) |
+| [docs/relabelling.md](docs/relabelling.md) | mapping Lichess's labels onto Stockfish 19's scale with a piecewise cubic            |
 | [scripts/README.md](scripts/README.md) | the build, match and packaging scripts                                                   |
 
 ## Credits

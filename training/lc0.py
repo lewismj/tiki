@@ -38,6 +38,7 @@ from rich.progress import (BarColumn, DownloadColumn, Progress, SpinnerColumn, T
 from rich.table import Table
 
 from tiki_nnue import binary
+from tiki_nnue.features import SCALE
 
 BASE_URL = "https://storage.lczero.org/files/training_data"
 # The server (behind Cloudflare) refuses Python's default User-Agent.
@@ -83,9 +84,6 @@ def policy_moves():
 
 MOVES = policy_moves()
 assert len(MOVES) == 1858
-
-
-SCALE = 400     # tiki_nnue/model.py's SCALE (not imported, it would load torch in every worker).
 
 
 def q_to_centipawns(q):

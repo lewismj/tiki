@@ -137,7 +137,7 @@ FIELDS = {f.key: f for f in (
     Field("epochs", "Epochs", "80"),
     Field("epoch_positions", "Epoch positions", "100000000", help="0: a whole pass over the data"),
     Field("batch_size", "Batch size", "16384"),
-    Field("hidden", "Hidden", "512", help="accumulator width per side (the engine's NNUE_HIDDEN)"),
+    Field("hidden", "Hidden", "768", help="accumulator width per side (the engine's NNUE_HIDDEN)"),
     Field("buffer", "Buffer", "16000000", help="positions shuffled together (68 bytes each, two in memory)"),
     Field("lr", "Learning rate", "0.001"),
     Field("lr_schedule", "Schedule", "cosine", "choice", ("cosine", "step")),

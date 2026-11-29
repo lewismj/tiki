@@ -34,6 +34,10 @@ uint64_t bench(int depth);
  * number of positions written, -1 if the file can't be opened, -2 if it exists and isn't binary data. */
 int64_t datagen_to_file(const char* path, int games, int depth, uint32_t seed);
 
+/* Datagen's quiet test for FENs on stdin, one per line: writes "1" (quiet) or "0" to stdout for each
+ * (quiet_filter in core/src/datagen.h). Returns the number of lines read. */
+uint64_t quiet_positions(int depth);
+
 /* Loads the network at 'net_path' and prints its evaluation of 'fen' (centipawns, side to move).
  * Returns 0, or 1 if the network can't be loaded. Used to check the trainer's export. */
 int nnue_eval_fen(const char* net_path, const char* fen);

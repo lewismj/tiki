@@ -16,22 +16,24 @@ HalfKAv2_hm (22528) -> 512 per side -> pairwise -> concat (512) -> 16 -> CReLU -
   and mirrored left-right when its king is on files e-h, so there are 32 king buckets. The kinds
   are own/their pawn, knight, bishop, rook and queen (10), plus one shared kind for both kings
   (the "A"). So 32 × 11 × 64 = 22528 inputs, and at most 32 are active.
-- **Accumulator.** 512 values per perspective (`--hidden`, the engine's `NNUE_HIDDEN`): the feature transformer's bias plus the sum of
+- **Accumulator.** 768 values per perspective (`--hidden`, the engine's `NNUE_HIDDEN`): the feature transformer's bias plus the sum of
   the active features' rows.
-- **Pairwise.** Each perspective's accumulator becomes 256 hidden layer inputs: the first half times
+- **Pairwise.** Each perspective's accumulator becomes 384 hidden layer inputs: the first half times
   the second, each clamped to 0..1 (Stockfish's pairwise activation), the side to move's first. A
   smooth, square-like activation like SCReLU, at half the inputs: on 30M positions (3 epochs of
   2026-10) it trained as well as 1024 SCReLU inputs (validation 0.024267 vs 0.024260; the
   architecture before the hidden layer: 0.024559), and the hidden layer costs half as much.
-- **Layer stacks (output buckets).** 32 small networks (512 -> 16 -> CReLU -> 1 each) share the
+- **Layer stacks (output buckets).** 32 small networks (768 -> 16 -> [CReLU, SqrCReLU] -> 32 -> [CReLU, SqrCReLU]
+  -> 1 over all 96 activations, plus the first layer's sums 14 - 15 as a skip; `model.py`) share the
   accumulator, and a position uses one, as in Stockfish's SFNNv18: piece bucket × 4 + 2 if the side
   to move has a queen + 1 if the other side has, where the piece bucket is (pieces - 2) / 4 (kings
   included, so 2-5 pieces is 0 and 30-32 is 7). The hidden layer is trained as each bucket's own
   layer plus one shared by all of them (folded together on export, like the factoriser), so rarely
   seen buckets start from what the common ones learnt; the own layers start at zero and the output
   layers equal, so every bucket starts as the same network. Only one stack is evaluated, so 32 cost
-  no more than 1. The network after the accumulator takes about 116 ns per evaluation against 52 ns
-  before (AVX2), about 6% of search speed. Earlier formats (versions 1-4: an output layer straight
+  no more than 1. The one-hidden-layer stack (version 6) took about 116 ns per evaluation against
+  52 ns before (AVX2), about 6% of search speed; the version 9 stack (second layer, squared CReLU,
+  int16 skip) adds about 70 ns to it on x86-64-bmi2 and 45 ns on x86-64-vnni512, at 768 inputs. Earlier formats (versions 1-4: an output layer straight
   from the accumulator, PSQT, a hidden layer on 1024 SCReLU inputs) are a different network and aren't
   loaded; the 1024-input version cost about 290 ns, 30% of search speed. PSQT was tried (a value per feature and bucket, as Stockfish
   had until SFNNv17) and lost: validation 0.021374 vs 0.021330, and -6 ± 20 Elo after 340 games.
@@ -259,6 +261,37 @@ the data already has (335) evens out the months and keeps the eval scale. Only t
 output goes via a `.part` file, existing outputs are skipped (`--force` rewrites them), and the table shows
 `s` fitted again on each output, which should be the `--scale-to` value.
 
+#### Mapping labels onto Stockfish's scale (`label_map.py`)
+
+Even after `rescale.py`, Lichess's labels aren't on Stockfish 19's scale: they come from many Stockfish
+versions and depths, slightly overstate small advantages and understate large ones (about 0.75 of
+Stockfish 19 at 1M nodes above 150 cp, while Fishtest's labels match it). One factor can't fix a shortfall
+that depends on the score's size, so `label_map.py` scores a sample with one engine at fixed settings and
+fits a monotone curve from label to engine score:
+
+```bash
+python3 label_map.py sample /mnt/f/lichess2/data-2000-s100-tb-s335 --positions 50000 --out sample.jsonl
+python3 label_map.py score sample.jsonl --out scored.jsonl --engine stockfish.exe --nodes 1000000 --workers 14
+python3 label_map.py fit scored.jsonl --out lichess-map.json
+python3 label_map.py apply /mnt/f/lichess2/data-2000-s100-tb-s335 /mnt/f/lichess2/data-2000-s100-tb-s335-mapped --map lichess-map.json
+```
+
+The curve is fitted as label = h(engine score), grouped by the engine's score, and inverted: grouping by the
+label instead would pull noisy labels towards 0 (regression to the mean) and teach the net to understate
+small evals. The candidates (a single factor, a bucket table, a monotone cubic through the buckets) are
+fitted on one half of the sample and judged on the other by calibration: over positions the engine scores
+at X, the mapped labels' mean win probability should be X's. Beyond the edges that 1% of the labels lie
+outside, a label keeps the curve's factor at the edge. The target has to be 1M nodes: 100k and 200k score
+large advantages 8-13% lower, and 1M is the scale Fishtest's labels match. Scoring runs about 5 positions
+a second on 14 threads and resumes if stopped; `compare` sets two scored samples of the same positions
+side by side.
+
+The by-file table shows whether one curve fits every month. For the 2023-01 to 2026-10 data it didn't: from
+2026-02 the labels are about 7% more compressed, so the scored sample was split into the two periods, each
+fitted on its own (`fit early.jsonl --kind pchip --n 100`, `fit late.jsonl --kind pchip --n 50`) and each
+month applied with its period's map. The reasoning and results are in
+[docs/relabelling.md](../docs/relabelling.md).
+
 #### Adding a Lichess month
 
 Every month goes through the same three steps before it's trained on: convert, relabel with the Syzygy
@@ -294,7 +327,15 @@ is unchanged (byte for byte). The scores are final, so these files are relabelle
 lichess_convert/lichess_convert --min-elo 2000 --decisive-only 1000 \
         /mnt/f/lichess2/lichess_db_standard_rated_$M.pgn.zst /mnt/f/lichess2/decisive-2000/lichess-$M.bin
 syzygy_relabel/syzygy_relabel --tb /mnt/f/syzygy/wdl /mnt/f/lichess2/decisive-2000 /mnt/f/lichess2/decisive-2000-tb
+python3 decisive_scores.py /mnt/f/lichess2/decisive-2000-tb /mnt/f/lichess2/decisive-2000-tb-3000 --old-base 1000 --base 3000
 ```
+
+At 1000 the trainer's target for these was a 92% win, below the mapped Lichess data near its 3000 cap, so
+`decisive_scores.py` moves the made-up scores up to 3000 (a mate in 1 to 3190) and, within the tablebases
+(6 pieces), makes each score follow the tablebase result: a draw scores 0. That is rare (327 of 16.3M
+positions, and 110 with the wrong sign). With 7 pieces or more the result is the game's and disagrees with the
+score in 10% of positions (3.9% drawn, 6.4% lost by the side the score favours), but Stockfish 19 at 1M nodes
+sided with the score in every one of 3,000 such positions (90% it scored as mates), so those scores are kept.
 
 A month gives about a twentieth as many positions as its normal conversion: about a third of them with 6
 pieces or fewer, and a quarter with 15 or more (mostly mating attacks).
@@ -315,6 +356,32 @@ training/fishtest_convert.sh 26 01 02 03 04 05 06 07 08 09 10 11     # -> /mnt/f
 ```
 
 `make -C lichess_convert test-fishtest PGN=<file.pgn.gz>` checks the conversion against python-chess.
+
+#### Lichess's cloud evaluations (`lichess_evals.py`)
+
+[mateuszgrzyb/lichess-stockfish-normalized](https://huggingface.co/datasets/mateuszgrzyb/lichess-stockfish-normalized)
+holds Lichess's cloud evaluations, deduplicated: 316M positions in 10 parquet files (fen, depth, cp, mate,
+White's view), CC BY 4.0. Most are positions people analysed, so many are tactical, mating or composed.
+`lichess_evals.py` writes one `.bin` per parquet file, keeping centipawn scores (no mates) within 3000, not in
+check, valid positions with 10 pieces or more. With no next move to check, `tiki quiet <depth>` decides whether a
+position is quiet, by datagen's test: the best move of a search to that depth is neither a capture nor a
+promotion. There are no game results, so every record is a draw: train on it with `--wdl 0`. It needs pyarrow
+(Windows Python has it):
+
+```bash
+python lichess_evals.py F:/lichess-sf-eval F:/lichess-sf-eval-bin --tiki ../build-windows/engine/app/tiki.exe \
+    --net <a .nnue file> --depth 4 --workers 14
+```
+
+Checked against Stockfish's best move (100k nodes) on 2,000 positions, 26% of which have a capture or promotion
+as the best move: a rule from the board alone (the side to move can promote, or capture a more valuable or an
+undefended piece) dropped 29% of positions, 44% of them wrongly, and still left 13.8% tactical among those kept.
+`tiki quiet` (a 3-epoch test network) at depth 4 drops 26.5%, 22.5% wrongly, and leaves 7.6% (6.1% at depth 6,
+four times slower), against 6.7% in the Lichess games data. Depth 4 takes about 0.45 ms a position, about 2 hours
+for the whole dataset on 14 processes.
+
+The scores are compressed like the Lichess game labels, so they go through `label_map.py` with their own
+sample and curve.
 - **Downloads:** with `--download-dir`, each tar is downloaded first (with a progress bar, resuming
   a partial `.part` file) and kept, so it can be converted again later with other options.
 - **Re-running:** tars already converted are skipped, so you can run the same command again.
@@ -361,7 +428,7 @@ Set `TIKI_APP` to the `tiki` binary to include the engine cross-check in the tes
 | `--lr-min` | 1e-5 | `cosine`: the learning rate of the last epoch |
 | `--wdl` | 0.3 | weight of the game result against the search score |
 | `--loss-power` | 2 | exponent of the error between win probabilities: 2 is the MSE, above 2 weights large errors more (Stockfish uses 2.5). With a power other than 2 the log also gives the validation MSE, since losses at different powers don't compare; resuming with another power is allowed |
-| `--hidden` | 512 | accumulator width per side (the engine's `NNUE_HIDDEN`) |
+| `--hidden` | 768 | accumulator width per side (the engine's `NNUE_HIDDEN`) |
 | `--factoriser` | off | train shared rows across the king buckets as well (see Network); a checkpoint resumes only with the setting it was trained with |
 | `--validation` | 0.02 | fraction held out for the validation loss, as whole games |
 | `--batch-size` | 16384 | |
@@ -478,6 +545,24 @@ TIKI_EVALFILE=nets/tiki-20.nnue build/engine/app/tiki bench
 ```
 
 `tiki datagen` searches with it too, so self-play data then comes from tiki's own net.
+
+`nnue_average.py` averages training checkpoints (.pt) weight by weight in float and exports one network, so
+it's quantised once, optionally weighted: `python3 nnue_average.py tiki-77.pt tiki-78.pt -o out.nnue
+--weights 1 3`. It only helps for nets from the same training lineage (checkpoints of one run, or fine-tunes
+of the same parent); independently trained nets don't average. SPRT the result against the best of its
+inputs.
+
+`permute_net.py` reorders an exported network's first-layer inputs for speed, before it goes into `models/`.
+The engine's first layer multiplies only the groups of four inputs that have a nonzero input, and the order of
+the inputs is arbitrary, so this puts the inputs that are nonzero together into the same groups. It measures
+them on positions from training data. The evaluation is exactly the same, so the bench must be too:
+
+```bash
+python3 permute_net.py nets/tiki-150.nnue nets/tiki-150-perm.nnue --data /mnt/f/fishtest-data/fishtest-2026-11.bin /mnt/f/lichess2/data-2000-s100-tb-s335-mapped/lichess-2026-10.bin
+TIKI_EVALFILE=nets/tiki-150-perm.nnue build/engine/app/tiki bench
+```
+
+On tiki-150 the nonzero groups went from 36% to 28% (about 1% more nodes per second).
 
 ### 5. Test it in games
 
@@ -628,5 +713,5 @@ TIKI_APP=../build/engine/app/tiki python3 -m unittest discover -s tests
   - a node limit instead of a depth limit.
 - **Loss power 2.5** (Stockfish's exponent, `--loss-power 2.5`) against 2, on the same data: compare by SPRT,
   as the validation loss of a different power isn't comparable.
-- **Bigger nets:** a second hidden layer (512 -> 16 -> 32 -> 1, cheap), then a wider accumulator once there is
-  enough data.
+- **Bigger nets:** the second hidden layer and a 768 accumulator (format version 9) are in; 1024 once there is
+  more data.

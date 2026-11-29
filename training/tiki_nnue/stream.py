@@ -25,18 +25,6 @@ from .data import VALIDATION_BLOCK, batch_tensors
 CHUNK = 1 << 18     # Records read at once: 17 MB of consecutive positions.
 
 
-def data_files(paths):
-    """The .bin and .txt files among 'paths', with directories expanded (sorted, .part files left out)."""
-    files = []
-    for path in paths:
-        if os.path.isdir(path):
-            files.extend(sorted(os.path.join(path, name) for name in os.listdir(path)
-                                if name.endswith((".bin", ".txt"))))
-        else:
-            files.append(path)
-    return list(dict.fromkeys(files))
-
-
 class StreamData:
     """The training and validation ranges of a set of binary data files."""
 

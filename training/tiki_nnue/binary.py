@@ -84,6 +84,18 @@ class _Serial:
         return map(function, items)
 
 
+def data_files(paths):
+    """The .bin and .txt files among 'paths', with directories expanded (sorted, .part files left out)."""
+    files = []
+    for path in paths:
+        if os.path.isdir(path):
+            files.extend(sorted(os.path.join(path, name) for name in os.listdir(path)
+                                if name.endswith((".bin", ".txt"))))
+        else:
+            files.append(path)
+    return list(dict.fromkeys(files))
+
+
 def count(path):
     """Number of records in a binary file, checking its header and size."""
     with open(path, "rb") as file:

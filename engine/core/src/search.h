@@ -119,7 +119,8 @@ int history_prune_threshold(int lmr_depth);
 int futility_margin(int lmr_depth, int stat);
 int ref_capture_class(const board_t* board, move_t mv);
 int lmr_reduction(int depth, int move_number, int ply, bool is_pv_node, bool cut_node, bool improving, bool gives_check,
-                  bool is_quiet, int stat, bool tt_capture, bool refutation, int capture_class, bool tt_deep);
+                  bool is_quiet, int stat, bool tt_capture, bool refutation, int capture_class, bool tt_deep,
+                  int correction);
 /* Correction history (corr_history_t): the correction to the position's static eval, within
  * +-CORR_MAX, and an update moving it towards 'error' (score - corrected eval) at this depth. */
 int eval_correction(const board_t* board, const search_state_t* search_state);

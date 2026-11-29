@@ -90,6 +90,7 @@ int main(int argc, char* argv[]) {
     RUN_TEST(test_nnue_evaluate_known_value);
     RUN_TEST(test_nnue_output_buckets);
     RUN_TEST(test_nnue_rejects_other_versions);
+    RUN_TEST(test_nnue_rejects_large_skip_weights);
     RUN_TEST(test_nnue_file_keeps_hidden_weight_order);
     RUN_TEST(test_nnue_evaluate_colour_symmetric);
     RUN_TEST(test_nnue_save_load_round_trip);
@@ -106,6 +107,7 @@ int main(int argc, char* argv[]) {
     RUN_TEST(test_datagen_binary_matches_text);
     RUN_TEST(test_datagen_binary_file);
     RUN_TEST(test_datagen_deterministic);
+    RUN_TEST(test_quiet_filter);
     RUN_TEST(test_search_mate_in_one);
     RUN_TEST(test_search_stalemate_root);
     RUN_TEST(test_search_checkmated_root);

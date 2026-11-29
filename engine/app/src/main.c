@@ -61,6 +61,14 @@ int main(int argc, char* argv[]) {
         return EXIT_SUCCESS;
     }
 
+    /* 'tiki quiet [depth]', datagen's quiet test for training positions: a FEN per line on stdin,
+     * "1" (quiet) or "0" per line on stdout. */
+    if (argc >= 2 && strcmp(argv[1], "quiet") == 0) {
+        setvbuf(stdout, NULL, _IOFBF, 1 << 16);
+        quiet_positions(argc >= 3 ? atoi(argv[2]) : 4);
+        return EXIT_SUCCESS;
+    }
+
     /* Run main UCI loop.           */
     uci_main();
 

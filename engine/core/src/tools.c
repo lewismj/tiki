@@ -51,6 +51,10 @@ int64_t datagen_to_file(const char* path, int games, int depth, uint32_t seed) {
     return (int64_t) written;
 }
 
+uint64_t quiet_positions(int depth) {
+    return quiet_filter(stdin, stdout, depth);
+}
+
 bool load_startup_network(void) {
     const char* path = getenv(TIKI_EVALFILE_ENV);
     if (path == NULL || *path == '\0') {

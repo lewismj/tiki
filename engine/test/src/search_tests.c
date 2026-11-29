@@ -265,22 +265,25 @@ void test_lmr_reduction_terms() {
     const int q = lmr_quiet_table[6][10];
     int expected = (q + LMR_QUIET_NON_PV + LMR_QUIET_CUT_NODE + LMR_QUIET_NOT_IMPROVING - LMR_STAT_OFFSET / LMR_STAT_DIV +
                     PLY_GRAIN / 2) / PLY_GRAIN;
-    TEST_ASSERT_EQUAL_INT(expected, lmr_reduction(6, 10, 4, false, true, false, false, true, 0, false, false, 0, false));
+    TEST_ASSERT_EQUAL_INT(expected, lmr_reduction(6, 10, 4, false, true, false, false, true, 0, false, false, 0, false, 0));
     /* Each term moves it its own way: a refutation, a check, a deep TT entry less; a TT capture more. */
-    const int base = lmr_reduction(12, 20, 4, false, false, true, false, true, 0, false, false, 0, false);
-    TEST_ASSERT_TRUE(lmr_reduction(12, 20, 4, false, false, true, false, true, 0, false, true, 0, false) < base);
-    TEST_ASSERT_TRUE(lmr_reduction(12, 20, 4, false, false, true, true, true, 0, false, false, 0, false) < base);
-    TEST_ASSERT_TRUE(lmr_reduction(12, 20, 4, false, false, true, false, true, 0, true, false, 0, false) > base);
+    const int base = lmr_reduction(12, 20, 4, false, false, true, false, true, 0, false, false, 0, false, 0);
+    TEST_ASSERT_TRUE(lmr_reduction(12, 20, 4, false, false, true, false, true, 0, false, true, 0, false, 0) < base);
+    TEST_ASSERT_TRUE(lmr_reduction(12, 20, 4, false, false, true, true, true, 0, false, false, 0, false, 0) < base);
+    TEST_ASSERT_TRUE(lmr_reduction(12, 20, 4, false, false, true, false, true, 0, true, false, 0, false, 0) > base);
     /* A good history reduces less: stat 15360 is a ply. */
     TEST_ASSERT_EQUAL_INT(base - 1, lmr_reduction(12, 20, 4, false, false, true, false, true, LMR_STAT_DIV * PLY_GRAIN, false,
-                                                  false, 0, false));
+                                                  false, 0, false, 0));
+    /* A large correction (the network has been off here) reduces less: a ply is (PLY_GRAIN / LMR_CORRECTION) cp. */
+    TEST_ASSERT_TRUE(lmr_reduction(12, 20, 4, false, false, true, false, true, 0, false, false, 0, false,
+                                   (PLY_GRAIN + LMR_CORRECTION - 1) / LMR_CORRECTION) < base);
     /* Captures: the capture table, a winning capture less, at a cut node more. */
     const int c = lmr_capture_table[8][12];
     expected = (c - LMR_CAPTURE_WINNING + LMR_CAPTURE_CUT_NODE + PLY_GRAIN / 2) / PLY_GRAIN;
-    TEST_ASSERT_EQUAL_INT(expected, lmr_reduction(8, 12, 3, false, true, true, false, false, 0, false, false, 2, false));
+    TEST_ASSERT_EQUAL_INT(expected, lmr_reduction(8, 12, 3, false, true, true, false, false, 0, false, false, 2, false, 0));
     /* PV nodes: PLY_GRAIN * depth / (1 + ply + depth) less. */
     expected = (lmr_quiet_table[6][10] - LMR_STAT_OFFSET / LMR_STAT_DIV - PLY_GRAIN * 6 / (1 + 2 + 6) + PLY_GRAIN / 2) / PLY_GRAIN;
-    TEST_ASSERT_EQUAL_INT(expected, lmr_reduction(6, 10, 2, true, false, true, false, true, 0, false, false, 0, false));
+    TEST_ASSERT_EQUAL_INT(expected, lmr_reduction(6, 10, 2, true, false, true, false, true, 0, false, false, 0, false, 0));
 }
 
 void test_move_loop_pruning_thresholds() {
@@ -1423,7 +1426,7 @@ void test_probcut_conditions() {
 void test_tunable_parameters() {
 #ifdef TIKI_TUNE
     /* A tuning build: the parameters are variables, set by name (any case) and kept in range. */
-    TEST_ASSERT_EQUAL_INT(117, tunable_count);
+    TEST_ASSERT_EQUAL_INT(118, tunable_count);
     const int saved = RFP_MARGIN;
     TEST_ASSERT_TRUE(set_tunable("rfp_margin", 10, 120));
     TEST_ASSERT_EQUAL_INT(120, RFP_MARGIN);

@@ -10,7 +10,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from tiki_nnue import binary
-from tiki_nnue.stream import Epoch, StreamData, TrainingStream, ValidationBatches, data_files
+from tiki_nnue.binary import data_files
+from tiki_nnue.stream import Epoch, StreamData, TrainingStream, ValidationBatches
 
 try:
     import chess

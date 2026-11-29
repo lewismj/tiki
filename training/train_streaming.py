@@ -26,7 +26,8 @@ from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn, T
 from tiki_nnue.export import export
 from tiki_nnue.model import TikiNNUE
 from tiki_nnue.reference import Reference
-from tiki_nnue.stream import Epoch, StreamData, TrainingStream, ValidationBatches, data_files
+from tiki_nnue.binary import data_files
+from tiki_nnue.stream import Epoch, StreamData, TrainingStream, ValidationBatches
 from train import (Log, add_loss_arguments, add_model_arguments, add_schedule_arguments, binary_files,
                    check_loss_arguments, console, epoch_result, init_model, load_model, load_scheduler,
                    make_scheduler, run_epoch)

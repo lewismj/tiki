@@ -24,7 +24,7 @@ from rich.table import Table
 
 from tiki_nnue import binary
 from tiki_nnue.model import SCALE
-from tiki_nnue.stream import data_files
+from tiki_nnue.binary import data_files
 
 BANDS = [-3000, -800, -400, -200, -100, -50, -20, 20, 50, 100, 200, 400, 800, 3001]
 

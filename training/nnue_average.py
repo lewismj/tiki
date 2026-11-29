@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Averages training checkpoints (.pt) weight by weight and exports the result as a tiki network (.nnue).
 
-    python3 scripts/nnue_average.py a.pt b.pt [...] -o out.nnue [--weights 2 1 ...] [--checkpoint out.pt]
+    python3 nnue_average.py a.pt b.pt [...] -o out.nnue [--weights 2 1 ...] [--checkpoint out.pt]
 
 The weights are averaged in float, before quantisation, so the net is rounded once (as the trainer's own export
 does) rather than averaging already rounded and clipped integers. --checkpoint also saves the averaged weights as a
@@ -20,7 +20,7 @@ import sys
 
 import torch
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "training"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from tiki_nnue.export import export  # noqa: E402
 from tiki_nnue.model import TikiNNUE  # noqa: E402

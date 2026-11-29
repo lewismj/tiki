@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from tiki_nnue.export import export  # noqa: E402
 from tiki_nnue.model import TikiNNUE  # noqa: E402
 
-SCRIPT = os.path.join(os.path.dirname(__file__), "..", "..", "scripts", "nnue_average.py")
+SCRIPT = os.path.join(os.path.dirname(__file__), "..", "nnue_average.py")
 spec = importlib.util.spec_from_file_location("nnue_average", SCRIPT)
 nnue_average = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(nnue_average)

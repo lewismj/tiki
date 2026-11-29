@@ -104,6 +104,7 @@ enum {
     LMR_CAPTURE_NOT_IMPROVING_DEFAULT = LMR_CAPTURE_NOT_IMPROVING,
     LMR_CAPTURE_CHECK_DEFAULT = LMR_CAPTURE_CHECK,
     LMR_TT_DEPTH_DEFAULT = LMR_TT_DEPTH,
+    LMR_CORRECTION_DEFAULT = LMR_CORRECTION,
     LMR_DEEPER_MARGIN_DEFAULT = LMR_DEEPER_MARGIN,
     PV_TT_MOVE_MIN_ROOT_DEPTH_DEFAULT = PV_TT_MOVE_MIN_ROOT_DEPTH,
     ALPHA_IMPROVEMENT_MIN_DEPTH_DEFAULT = ALPHA_IMPROVEMENT_MIN_DEPTH,
@@ -223,6 +224,7 @@ extern int tune_lmr_capture_cut_node;
 extern int tune_lmr_capture_not_improving;
 extern int tune_lmr_capture_check;
 extern int tune_lmr_tt_depth;
+extern int tune_lmr_correction;
 extern int tune_lmr_deeper_margin;
 extern int tune_pv_tt_move_min_root_depth;
 extern int tune_alpha_improvement_min_depth;
@@ -341,6 +343,7 @@ extern int tune_probcut_improving;
 #undef LMR_CAPTURE_NOT_IMPROVING
 #undef LMR_CAPTURE_CHECK
 #undef LMR_TT_DEPTH
+#undef LMR_CORRECTION
 #undef LMR_DEEPER_MARGIN
 #undef PV_TT_MOVE_MIN_ROOT_DEPTH
 #undef ALPHA_IMPROVEMENT_MIN_DEPTH
@@ -458,6 +461,7 @@ extern int tune_probcut_improving;
 #define LMR_CAPTURE_NOT_IMPROVING tune_lmr_capture_not_improving
 #define LMR_CAPTURE_CHECK tune_lmr_capture_check
 #define LMR_TT_DEPTH tune_lmr_tt_depth
+#define LMR_CORRECTION tune_lmr_correction
 #define LMR_DEEPER_MARGIN tune_lmr_deeper_margin
 #define PV_TT_MOVE_MIN_ROOT_DEPTH tune_pv_tt_move_min_root_depth
 #define ALPHA_IMPROVEMENT_MIN_DEPTH tune_alpha_improvement_min_depth
