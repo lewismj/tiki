@@ -15,10 +15,16 @@ static bool is_binary_path(const char* path) {
     return n >= 4 && strcmp(path + n - 4, ".bin") == 0;
 }
 
-int64_t datagen_to_file(const char* path, int games, int depth, uint32_t seed) {
+int64_t datagen_to_file(const char* path, const datagen_settings_t* settings) {
+    datagen_book_t book;
+    if (settings->book != NULL && !datagen_open_book(settings->book, &book)) return -3;
+
     const bool binary = is_binary_path(path);
     FILE* out = fopen(path, binary ? "ab" : "a");
-    if (out == NULL) return -1;
+    if (out == NULL) {
+        if (settings->book != NULL) datagen_close_book(&book);
+        return -1;
+    }
 
     if (binary) {
         /* A new file gets the header; positions are only appended to a file that has it. */
@@ -33,21 +39,27 @@ int64_t datagen_to_file(const char* path, int games, int depth, uint32_t seed) {
             if (in != NULL) fclose(in);
             if (!ok) {
                 fclose(out);
+                if (settings->book != NULL) datagen_close_book(&book);
                 return -2;
             }
         }
     }
 
     const datagen_options_t options = {
-            .games = games,
-            .depth = depth,
-            .random_plies = 8,
+            .games = settings->games,
+            .depth = settings->depth,
+            .random_plies = settings->random_plies,
             .max_plies = 400,
-            .seed = seed,
+            .max_open_score = settings->max_open_score,
+            .seed = settings->seed,
             .format = binary ? datagen_binary : datagen_text,
+            .book = settings->book != NULL ? &book : NULL,
+            .progress = stdout,
+            .progress_games = settings->progress_games,
     };
-    uint64_t written = datagen(out, &options);
+    uint64_t written = datagen(out, &options, NULL);
     fclose(out);
+    if (settings->book != NULL) datagen_close_book(&book);
     return (int64_t) written;
 }
 

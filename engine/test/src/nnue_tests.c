@@ -944,12 +944,14 @@ void test_material_network_values() {
 }
 
 
-static char* run_datagen_as(uint32_t seed, uint64_t* written, datagen_format_t format, long* bytes) {
+/* Runs datagen with 'options', returns what it wrote (NUL terminated), its size in 'bytes' and the
+ * positions in 'written' (either may be NULL), and fills 'stats' (NULL for none). */
+static char* run_datagen_options(const datagen_options_t* options, uint64_t* written, long* bytes,
+                                 datagen_stats_t* stats) {
     FILE* out = tmpfile();
     TEST_ASSERT_NOT_NULL(out);
-    const datagen_options_t options = { .games = 2, .depth = 3, .random_plies = 8, .max_plies = 80, .seed = seed,
-                                        .format = format };
-    *written = datagen(out, &options);
+    const uint64_t count = datagen(out, options, stats);
+    if (written != NULL) *written = count;
 
     long size = ftell(out);
     if (bytes != NULL) *bytes = size;
@@ -958,6 +960,17 @@ static char* run_datagen_as(uint32_t seed, uint64_t* written, datagen_format_t f
     TEST_ASSERT_EQUAL_size_t((size_t) size, fread(text, 1, (size_t) size, out));
     fclose(out);
     return text;
+}
+
+/* Two short games from the start position. */
+static datagen_options_t short_games(uint32_t seed, datagen_format_t format) {
+    return (datagen_options_t) { .games = 2, .depth = 3, .random_plies = 8, .max_plies = 80, .seed = seed,
+                                 .format = format };
+}
+
+static char* run_datagen_as(uint32_t seed, uint64_t* written, datagen_format_t format, long* bytes) {
+    const datagen_options_t options = short_games(seed, format);
+    return run_datagen_options(&options, written, bytes, NULL);
 }
 
 static char* run_datagen(uint32_t seed, uint64_t* written) {
@@ -1046,13 +1059,19 @@ void test_datagen_binary_matches_text() {
     free(binary);
 }
 
+/* datagen_to_file's settings: 'games' games at 'depth' from the start position, no opening check. */
+static datagen_settings_t file_settings(int games, int depth, uint32_t seed) {
+    return (datagen_settings_t) { .games = games, .depth = depth, .seed = seed, .random_plies = 8 };
+}
+
 void test_datagen_binary_file() {
     /* A new .bin file gets the header, later runs append records to it, and a file that isn't
      * binary data is refused rather than appended to. */
     const char* path = "datagen_test.bin";
     remove(path);
-    const int64_t first = datagen_to_file(path, 1, 2, 3);
-    const int64_t second = datagen_to_file(path, 1, 2, 4);
+    const datagen_settings_t first_settings = file_settings(1, 2, 3), second_settings = file_settings(1, 2, 4);
+    const int64_t first = datagen_to_file(path, &first_settings);
+    const int64_t second = datagen_to_file(path, &second_settings);
     TEST_ASSERT_TRUE(first > 0 && second > 0);
     FILE* in = fopen(path, "rb");
     TEST_ASSERT_NOT_NULL(in);
@@ -1067,7 +1086,7 @@ void test_datagen_binary_file() {
     FILE* other = fopen(path, "wb");
     fputs("not binary data\n", other);
     fclose(other);
-    TEST_ASSERT_EQUAL_INT64(-2, datagen_to_file(path, 1, 2, 3));
+    TEST_ASSERT_EQUAL_INT64(-2, datagen_to_file(path, &first_settings));
     remove(path);
 }
 
@@ -1082,6 +1101,110 @@ void test_datagen_deterministic() {
     free(a);
     free(b);
     free(c);
+}
+
+static void write_text_file(const char* path, const char* text) {
+    FILE* f = fopen(path, "wb");
+    TEST_ASSERT_NOT_NULL(f);
+    fputs(text, f);
+    fclose(f);
+}
+
+void test_datagen_book_index() {
+    /* Every non-blank line is a position; a missing or empty book is refused. */
+    const char* path = "datagen_book_test.epd";
+    write_text_file(path, "8/8/8/8/8/8/8/K6k w - - 0 1\n\n  \r\n4k3/8/8/8/8/8/8/4K3 b - - ; c0 \"a comment\"\r\n");
+    datagen_book_t book;
+    TEST_ASSERT_TRUE(datagen_open_book(path, &book));
+    TEST_ASSERT_EQUAL_UINT32(2, book.count);
+    datagen_close_book(&book);
+
+    write_text_file(path, "\n \n");
+    TEST_ASSERT_FALSE(datagen_open_book(path, &book));
+    remove(path);
+    TEST_ASSERT_FALSE(datagen_open_book(path, &book));
+
+    datagen_settings_t settings = file_settings(1, 2, 3);
+    settings.book = path;
+    TEST_ASSERT_EQUAL_INT64(-3, datagen_to_file("datagen_book_test.bin", &settings));
+    remove("datagen_book_test.bin");
+}
+
+void test_datagen_book_start_position() {
+    /* A book of only the start position (as an EPD line) plays the same games as no book: the book's
+     * choice doesn't use the random moves' sequence. */
+    const char* path = "datagen_book_test.epd";
+    write_text_file(path, "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1 ; id \"start\"\n");
+    datagen_book_t book;
+    TEST_ASSERT_TRUE(datagen_open_book(path, &book));
+
+    datagen_options_t options = short_games(11, datagen_text);
+    uint64_t plain_written, book_written;
+    char* plain = run_datagen_options(&options, &plain_written, NULL, NULL);
+    options.book = &book;
+    char* from_book = run_datagen_options(&options, &book_written, NULL, NULL);
+    TEST_ASSERT_TRUE(plain_written > 0);
+    TEST_ASSERT_EQUAL_UINT64(plain_written, book_written);
+    TEST_ASSERT_EQUAL_STRING(plain, from_book);
+
+    datagen_close_book(&book);
+    remove(path);
+    free(plain);
+    free(from_book);
+}
+
+void test_datagen_discards_lopsided_openings() {
+    /* From three queens up, every game's first search is far beyond the limit: all are discarded and
+     * nothing is written. Without the check the same games are played. */
+    const char* path = "datagen_book_test.epd";
+    write_text_file(path, "4k3/8/8/8/8/8/8/QQQ1K3 w - - 0 1\n");
+    datagen_book_t book;
+    TEST_ASSERT_TRUE(datagen_open_book(path, &book));
+
+    datagen_options_t options = short_games(5, datagen_text);
+    options.book = &book;
+    options.random_plies = 0;
+    options.max_open_score = 400;
+    datagen_stats_t stats;
+    uint64_t written;
+    char* text = run_datagen_options(&options, &written, NULL, &stats);
+    TEST_ASSERT_EQUAL_UINT64(0, written);
+    TEST_ASSERT_EQUAL_STRING("", text);
+    TEST_ASSERT_EQUAL_UINT64(2, stats.games);
+    TEST_ASSERT_EQUAL_UINT64(2, stats.discarded);
+    TEST_ASSERT_EQUAL_UINT64(0, stats.positions);
+    free(text);
+
+    options.max_open_score = 0;
+    text = run_datagen_options(&options, &written, NULL, &stats);
+    TEST_ASSERT_EQUAL_UINT64(2, stats.games);
+    TEST_ASSERT_EQUAL_UINT64(0, stats.discarded);
+    TEST_ASSERT_EQUAL_UINT64(written, stats.positions);
+    free(text);
+
+    datagen_close_book(&book);
+    remove(path);
+}
+
+void test_datagen_progress() {
+    /* A progress line every 'progress_games' games, and after the last. */
+    FILE* progress = tmpfile();
+    TEST_ASSERT_NOT_NULL(progress);
+    datagen_options_t options = short_games(3, datagen_text);
+    options.games = 3;
+    options.progress = progress;
+    options.progress_games = 2;
+    char* text = run_datagen_options(&options, NULL, NULL, NULL);
+    free(text);
+
+    char lines[512] = "";
+    rewind(progress);
+    const size_t n = fread(lines, 1, sizeof(lines) - 1, progress);
+    lines[n] = '\0';
+    fclose(progress);
+    TEST_ASSERT_NOT_NULL(strstr(lines, "games 2/3 ("));
+    TEST_ASSERT_NOT_NULL(strstr(lines, "games 3/3 ("));
+    TEST_ASSERT_NULL(strstr(lines, "games 1/3 ("));
 }
 
 /* quiet_filter: a line out for each line in, "1" only for a quiet position. */

@@ -12,6 +12,8 @@
 #include "uci.h"
 
 #define DATAGEN_MAX_PLIES 1000
+#define DATAGEN_BOOK_LINE 256           /* Longest book line read.           */
+#define DATAGEN_BOOK_STREAM 0x9E3779B9u  /* Seeds the book's random sequence. */
 
 
 typedef struct {
@@ -78,16 +80,66 @@ static void append_move(char* command, size_t size, move_t mv) {
     }
 }
 
-/* Plays one game, returns positions written (0 if the random opening ended the game). */
-static uint64_t play_game(FILE* out, const datagen_options_t* options, uint32_t* rng,
-                          board_t* board, search_state_t* search_state, datagen_position_t* positions) {
-    static char command[DATAGEN_MAX_PLIES * 6 + 64];
+bool datagen_open_book(const char* path, datagen_book_t* book) {
+    *book = (datagen_book_t) {0};
+    book->file = fopen(path, "rb");
+    if (book->file == NULL) return false;
+
+    uint32_t capacity = 0;
+    char line[DATAGEN_BOOK_LINE];
+    for (long offset = ftell(book->file); fgets(line, sizeof(line), book->file) != NULL; offset = ftell(book->file)) {
+        if (strspn(line, " \t\r\n") == strlen(line)) continue;       /* Blank. */
+        if (book->count == capacity) {
+            capacity = capacity ? capacity * 2 : 1024;
+            long* grown = realloc(book->offsets, capacity * sizeof(long));
+            if (grown == NULL) {
+                datagen_close_book(book);
+                return false;
+            }
+            book->offsets = grown;
+        }
+        book->offsets[book->count++] = offset;
+    }
+    if (book->count == 0) {
+        datagen_close_book(book);
+        return false;
+    }
+    return true;
+}
+
+void datagen_close_book(datagen_book_t* book) {
+    if (book->file != NULL) fclose(book->file);
+    free(book->offsets);
+    *book = (datagen_book_t) {0};
+}
+
+/* The 'position' command for a random book position, or the start position without a book. */
+static void start_command(char* command, size_t size, const datagen_book_t* book, uint32_t* book_rng) {
+    if (book == NULL) {
+        snprintf(command, size, "position startpos moves");
+        return;
+    }
+    char line[DATAGEN_BOOK_LINE];
+    fseek(book->file, book->offsets[next_random_32(book_rng) % book->count], SEEK_SET);
+    if (fgets(line, sizeof(line), book->file) == NULL) line[0] = '\0';
+    line[strcspn(line, ";\r\n")] = '\0';
+    for (size_t n = strlen(line); n > 0 && isspace((unsigned char) line[n - 1]); n--) line[n - 1] = '\0';
+    snprintf(command, size, "position fen %s moves", line);
+}
+
+/* Plays one game, returns positions written (0 if the random opening ended the game, or the game
+ * was discarded: then 'discarded' is set). */
+static uint64_t play_game(FILE* out, const datagen_options_t* options, uint32_t* rng, uint32_t* book_rng,
+                          board_t* board, search_state_t* search_state, datagen_position_t* positions,
+                          bool* discarded) {
+    static char command[DATAGEN_MAX_PLIES * 6 + DATAGEN_BOOK_LINE + 32];
     move_t moves[MOVE_BUFFER_SIZE];
     limits_t limits;
 
+    *discarded = false;
     tt_clear();
     init_search_state(search_state);
-    snprintf(command, sizeof(command), "position startpos moves");
+    start_command(command, sizeof(command), options->book, book_rng);
     parse_position(command, board, search_state);
 
     /* Random opening, so the games differ. */
@@ -121,6 +173,12 @@ static uint64_t play_game(FILE* out, const datagen_options_t* options, uint32_t*
         move_t mv = find_best_move(board, search_state, &limits);
         const int score = board->side == white ? search_state->score : -search_state->score;
 
+        if (ply == options->random_plies && options->max_open_score > 0 &&
+            (score > options->max_open_score || score < -options->max_open_score)) {
+            *discarded = true;
+            return 0;
+        }
+
         if (score >= MATE_SCORE || score <= -MATE_SCORE) {
             result = score > 0 ? 1.0 : 0.0;
             break;
@@ -145,7 +203,8 @@ static uint64_t play_game(FILE* out, const datagen_options_t* options, uint32_t*
         }
 
         append_move(command, sizeof(command), mv);
-        parse_position(command, board, search_state);    }
+        parse_position(command, board, search_state);
+    }
 
     for (int i = 0; i < recorded; i++) {
         if (options->format == datagen_binary) {
@@ -161,24 +220,40 @@ static uint64_t play_game(FILE* out, const datagen_options_t* options, uint32_t*
     return (uint64_t) recorded;
 }
 
-uint64_t datagen(FILE* out, const datagen_options_t* options) {
+uint64_t datagen(FILE* out, const datagen_options_t* options, datagen_stats_t* stats) {
     static board_t board;
     static search_state_t search_state;
     static datagen_position_t positions[DATAGEN_MAX_PLIES];
     uint32_t rng = options->seed ? options->seed : random_seed;
+    /* The book's choices have their own sequence, so the random moves don't depend on the book. */
+    uint32_t book_rng = (rng ^ DATAGEN_BOOK_STREAM) != 0 ? rng ^ DATAGEN_BOOK_STREAM : random_seed;
 
     /* A small TT, cleared every game. The previous size is restored after. */
     const size_t previous_mb = (tt_size * sizeof(transposition_node_t)) >> 20;
     init_transposition_table(DATAGEN_HASH_MB);
 
-    uint64_t written = 0;
+    datagen_stats_t done = {0};
+    const uint64_t start = clock_time_ms();
     for (int game = 0; game < options->games; game++) {
-        written += play_game(out, options, &rng, &board, &search_state, positions);
+        bool discarded;
+        done.positions += play_game(out, options, &rng, &book_rng, &board, &search_state, positions, &discarded);
+        done.discarded += discarded;
+        done.games++;
+        fflush(out);
+        if (options->progress != NULL && options->progress_games > 0 &&
+            (done.games % (uint64_t) options->progress_games == 0 || game + 1 == options->games)) {
+            const uint64_t ms = clock_time_ms() - start;
+            fprintf(options->progress, "games %llu/%d (%llu discarded), positions %llu, %llu positions/s\n",
+                    (unsigned long long) done.games, options->games, (unsigned long long) done.discarded,
+                    (unsigned long long) done.positions,
+                    (unsigned long long) (ms ? done.positions * 1000 / ms : 0));
+            fflush(options->progress);
+        }
     }
-    fflush(out);
 
     init_transposition_table(previous_mb ? previous_mb : DATAGEN_HASH_MB);
-    return written;
+    if (stats != NULL) *stats = done;
+    return done.positions;
 }
 
 /* Whether the position is quiet (quiet_filter in datagen.h). */

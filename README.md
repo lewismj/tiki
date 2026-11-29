@@ -73,7 +73,7 @@ Any UCI GUI or tester can run `tiki` (`tiki.exe`) directly.
 | Command                                      |                                                                                        |
 | -------------------------------------------- | -------------------------------------------------------------------------------------- |
 | `tiki bench [depth]`                         | fixed benchmark: node count (a signature of the search and network) and speed          |
-| `tiki datagen <file> [games] [depth] [seed]` | self-play training data: the trainer's binary format for a `.bin` file, text otherwise |
+| `tiki datagen <file> [games] [depth] [seed]` | self-play training data: the trainer's binary format for a `.bin` file, text otherwise; options `--book`, `--random`, `--max-open`, `--progress` ([training/README.md](training/README.md#self-play-tiki-datagen)) |
 | `tiki nnue-eval <net> <fen>`                 | a network's evaluation of a position                                                   |
 | `tiki quiet [depth]`                         | datagen's quiet test for FENs on stdin: `1` (quiet) or `0` per line, default depth 4    |
 

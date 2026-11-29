@@ -1,13 +1,16 @@
 #ifndef TIKI_DATAGEN_H
 #define TIKI_DATAGEN_H
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 
 /**
- * Self-play training data for the NNUE trainer (training/). Each game starts with a few random
- * legal moves, then tiki plays itself at a fixed depth. Quiet positions (not in check, best move
- * not a capture or promotion, not a mate score) are written in one of two formats:
+ * Self-play training data for the NNUE trainer (training/). Each game starts from the start position,
+ * or a random position of a book, and a few random legal moves, then tiki plays itself at a fixed
+ * depth. A game whose first search scores beyond max_open_score is discarded, so lopsided openings
+ * add nothing. Quiet positions (not in check, best move not a capture or promotion, not a mate score)
+ * are written, a game's when it ends, in one of two formats:
  *
  * - datagen_text, one per line:
  *
@@ -41,17 +44,40 @@
 
 typedef enum { datagen_text, datagen_binary } datagen_format_t;
 
+/* Opening positions, one FEN per line (an EPD's first four fields are enough; text from a ';' on
+ * is ignored): the offset of each line in the open file, so a large book isn't held in memory. */
 typedef struct {
-    int games;
-    int depth;          /* Search depth per move.                      */
-    int random_plies;   /* Random legal moves at the start of a game.  */
-    int max_plies;      /* Longer games are adjudicated a draw.        */
-    uint32_t seed;      /* Same seed, same games (single threaded).    */
+    FILE* file;
+    long* offsets;
+    uint32_t count;
+} datagen_book_t;
+
+/* Indexes the book at 'path', false if it can't be read or has no positions. */
+bool datagen_open_book(const char* path, datagen_book_t* book);
+void datagen_close_book(datagen_book_t* book);
+
+typedef struct {
+    int games;          /* Games played, discarded ones included.                                 */
+    int depth;          /* Search depth per move.                                                 */
+    int random_plies;   /* Random legal moves at the start of a game, after the book position.    */
+    int max_plies;      /* Longer games are adjudicated a draw.                                   */
+    int max_open_score; /* Discard a game whose first search scores beyond +-this (cp), 0 never.  */
+    uint32_t seed;      /* Same seed, same games (single threaded).                               */
     datagen_format_t format;
+    datagen_book_t* book;     /* Where games start, NULL for the start position.                  */
+    FILE* progress;           /* A progress line every progress_games games, NULL for none.       */
+    int progress_games;
 } datagen_options_t;
 
-/* Plays the games and writes the positions to 'out', returns the number of positions written. */
-uint64_t datagen(FILE* out, const datagen_options_t* options);
+typedef struct {
+    uint64_t games;
+    uint64_t discarded;
+    uint64_t positions;
+} datagen_stats_t;
+
+/* Plays the games and writes the positions to 'out', flushed after each game. Returns the number of
+ * positions written, and fills 'stats' (NULL for none). */
+uint64_t datagen(FILE* out, const datagen_options_t* options, datagen_stats_t* stats);
 
 /**
  * Datagen's quiet test for positions from elsewhere (training data without a next move): reads FENs

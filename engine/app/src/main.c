@@ -42,13 +42,41 @@ int main(int argc, char* argv[]) {
         return verify_main(argc, argv);
     }
 
-    /* 'tiki datagen <file> [games] [depth] [seed]', NNUE training data (see training/README.md):
-     * the trainer's binary format for a .bin file, text otherwise. */
+    /* 'tiki datagen <file> [games] [depth] [seed] [--book <file>] [--random <plies>] [--max-open <cp>]
+     * [--progress <games>]', NNUE training data (see training/README.md): the trainer's binary format
+     * for a .bin file, text otherwise. Random plies default to 8, or 2 with a book. */
     if (argc >= 3 && strcmp(argv[1], "datagen") == 0) {
-        int games = argc >= 4 ? atoi(argv[3]) : 100;
-        int depth = argc >= 5 ? atoi(argv[4]) : 8;
-        uint32_t seed = argc >= 6 ? (uint32_t) strtoul(argv[5], NULL, 10) : 1;
-        int64_t written = datagen_to_file(argv[2], games, depth, seed);
+        datagen_settings_t settings = { .games = 100, .depth = 8, .seed = 1, .book = NULL, .random_plies = -1,
+                                        .max_open_score = 400, .progress_games = 100 };
+        int positional = 0;
+        for (int i = 3; i < argc; i++) {
+            const bool has_value = i + 1 < argc;
+            if (strcmp(argv[i], "--book") == 0 && has_value) settings.book = argv[++i];
+            else if (strcmp(argv[i], "--random") == 0 && has_value) settings.random_plies = atoi(argv[++i]);
+            else if (strcmp(argv[i], "--max-open") == 0 && has_value) settings.max_open_score = atoi(argv[++i]);
+            else if (strcmp(argv[i], "--progress") == 0 && has_value) settings.progress_games = atoi(argv[++i]);
+            else if (strncmp(argv[i], "--", 2) == 0) {
+                fprintf(stderr, "Unknown datagen option '%s', or it needs a value.\n", argv[i]);
+                return EXIT_FAILURE;
+            }
+            else {
+                switch (positional++) {
+                    case 0: settings.games = atoi(argv[i]); break;
+                    case 1: settings.depth = atoi(argv[i]); break;
+                    case 2: settings.seed = (uint32_t) strtoul(argv[i], NULL, 10); break;
+                    default:
+                        fprintf(stderr, "Unexpected datagen argument '%s'.\n", argv[i]);
+                        return EXIT_FAILURE;
+                }
+            }
+        }
+        if (settings.random_plies < 0) settings.random_plies = settings.book != NULL ? 2 : 8;
+
+        int64_t written = datagen_to_file(argv[2], &settings);
+        if (written == -3) {
+            fprintf(stderr, "Could not read a position from the book '%s'.\n", settings.book);
+            return EXIT_FAILURE;
+        }
         if (written == -2) {
             fprintf(stderr, "'%s' exists and isn't tiki binary training data.\n", argv[2]);
             return EXIT_FAILURE;

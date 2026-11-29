@@ -25,6 +25,10 @@ void test_datagen_output_format();
 void test_datagen_binary_matches_text();
 void test_datagen_binary_file();
 void test_datagen_deterministic();
+void test_datagen_book_index();
+void test_datagen_book_start_position();
+void test_datagen_discards_lopsided_openings();
+void test_datagen_progress();
 void test_quiet_filter();
 
 #endif

@@ -117,12 +117,21 @@ positions; more data matters more than more epochs.
 
 #### Self-play (`tiki datagen`)
 
-The arguments are file, games, depth and seed. Run several processes with different seeds and the
-same or different files:
+The arguments are file, games (default 100), depth (8) and seed (1), then any of these options:
+
+| Option | Default | |
+| ------ | ------- | - |
+| `--book <file>` | none | start each game from a random position of this book, a FEN per line (an EPD such as `tools/books/uho/UHO_Lichess_4852_v1.epd`; text from a `;` on is ignored). Without it, games start from the start position |
+| `--random <plies>` | 8, or 2 with a book | random legal moves at the start, after the book position |
+| `--max-open <cp>` | 400 | discard a game whose first search, after the random moves, scores beyond +-this; 0 keeps every game |
+| `--progress <games>` | 100 | a progress line every this many games (games, discarded, positions, positions per second); 0 for none |
+
+datagen runs on one thread: run several processes with different seeds and the same or different files.
 
 ```bash
 build/engine/app/tiki datagen data/d8-s1.bin 10000 8 1      # the trainer's binary format
 build/engine/app/tiki datagen data/d8-s1.txt 10000 8 1      # text
+build/engine/app/tiki datagen data/uho-d9-s1.bin 100000 9 1 --book tools/books/uho/UHO_Lichess_4852_v1.epd
 ```
 
 - **A `.bin` file** gets the trainer's binary format (`TIKIBIN1`, `tiki_nnue/binary.py`), ready to train on,
@@ -131,6 +140,10 @@ build/engine/app/tiki datagen data/d8-s1.txt 10000 8 1      # text
 - **Any other name** gets text: each line is `fen | score | result`, with the score in centipawns and the
   result 1.0 / 0.5 / 0.0, both from white's side. The trainer converts it to a `.bin` on first use.
 - Both hold the same positions for the same games: the binary records are exactly the text lines encoded.
+- A game's positions are written, and the file flushed, when the game ends (each record needs the result), so
+  stopping a run loses only the game in progress.
+- The book is indexed, not loaded: about 8 bytes of memory per position. Its choices have their own random
+  sequence, so a book of only the start position plays the same games as no book.
 - At depth 8 expect very roughly 100 positions per second per process.
 - Before 2026-11-07 about half the games were broken: every second game started from the previous game's
   position (a UCI parsing bug), and many then repeated the start position for hundreds of plies. Don't

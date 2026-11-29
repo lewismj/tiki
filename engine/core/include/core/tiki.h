@@ -29,10 +29,22 @@ void uci_main(void);
 /* Search the fixed bench positions to 'depth' (0 for the default) and print nodes and nodes/second. */
 uint64_t bench(int depth);
 
+/* Settings for datagen_to_file. */
+typedef struct {
+    int games;
+    int depth;
+    uint32_t seed;
+    const char* book;       /* Opening positions, a FEN per line (EPD), NULL for the start position.   */
+    int random_plies;       /* Random moves at the start, after the book position.                     */
+    int max_open_score;     /* Discard a game whose first search scores beyond +-this (cp), 0 never.   */
+    int progress_games;     /* A progress line on stdout every this many games, 0 for none.            */
+} datagen_settings_t;
+
 /* Self-play NNUE training data appended to 'path' (formats in core/src/datagen.h): the trainer's
  * binary format if 'path' ends in .bin (a new file gets its header), text otherwise. Returns the
- * number of positions written, -1 if the file can't be opened, -2 if it exists and isn't binary data. */
-int64_t datagen_to_file(const char* path, int games, int depth, uint32_t seed);
+ * number of positions written, -1 if the file can't be opened, -2 if it exists and isn't binary data,
+ * -3 if the book can't be read or has no positions. */
+int64_t datagen_to_file(const char* path, const datagen_settings_t* settings);
 
 /* Datagen's quiet test for FENs on stdin, one per line: writes "1" (quiet) or "0" to stdout for each
  * (quiet_filter in core/src/datagen.h). Returns the number of lines read. */
