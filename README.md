@@ -10,11 +10,12 @@ A UCI chess engine in C (C23) with its own NNUE evaluation, for Linux, and Windo
 
 Not on a rating list yet. Gauntlets with one thread each, UHO openings.
 
-As of 29-Nov-26, Tiki is a little ahead of Eleanor 4.1 (3589, 80th on CCRL Blitz).
+As of 29-Nov-26, Tiki is a little ahead of Eleanor 4.1 (3589, 80th on CCRL Blitz) and well ahead of Leorik 3.2.1.
 
-| Opponent    | Time control (s) | Build and network                   | Games | Score | Elo      |
-| ----------- | ---------------- | ----------------------------------- | ----- | ----- | -------- |
-| Eleanor 4.1 | 40+0.4           | 29 Nov 2026, `tiki-2026-11-29.nnue` | 300   | 55.5% | +38 ± 23 |
+| Opponent     | Time control (s) | Build and network                   | Games | Score | Elo       |
+| ------------ | ---------------- | ----------------------------------- | ----- | ----- | --------- |
+| Eleanor 4.1  | 40+0.4           | 29 Nov 2026, `tiki-2026-11-29.nnue` | 300   | 55.5% | +38 ± 23  |
+| Leorik 3.2.1 | 40+0.4           | 29 Nov 2026, `tiki-2026-11-29.nnue` | 300   | 71.2% | +157 ± 21 |
 
 ## Network
 
