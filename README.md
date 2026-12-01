@@ -23,7 +23,7 @@ As of 29-Nov-26, Tiki is a little ahead of Eleanor 4.1 (3589, 80th on CCRL Blitz
 HalfKAv2_hm (22528) -> 768 x 2 -> pairwise products (384 x 2) -> [16 -> CReLU, SqrCReLU -> 32 -> CReLU, SqrCReLU -> 1] x 32 layer stacks
 ```
 
-The accumulator's halves are multiplied pairwise into 768 inputs for two small hidden layers (the same shape as Stockfish's after its first), one of 32 layer stacks chosen by the number of pieces and which sides have a queen. Trained with tiki's own PyTorch trainer on 2.34B positions from Lichess games between players rated 2000+, labelled with Lichess's Stockfish evaluations and the game results. There's no hand-crafted evaluation. See
+The accumulator's halves are multiplied pairwise into 768 inputs for two small hidden layers (the same shape as Stockfish's after its first), one of 32 layer stacks chosen by the number of pieces and which sides have a queen. Trained with tiki's own PyTorch trainer on 17B positions from Lichess games between players rated 2000+ (with Lichess's Stockfish evaluations mapped onto Stockfish 19 at 1M nodes) and Fishtest games, on the evaluations only. There's no hand-crafted evaluation. See
 [docs/nnue.md](docs/nnue.md).
 
 ## Features
