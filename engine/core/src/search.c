@@ -736,6 +736,28 @@ bool can_singular_extend(int depth, int tt_depth, tt_entry_type tt_type, int tt_
            tt_depth >= depth - SE_TT_DEPTH_MARGIN && !is_mate_score(tt_score);
 }
 
+/**
+ * Whether 'mv' shuffles: a quiet move from the square this side's previous move went to, whose own from
+ * square the move before that went to (a piece going back and forth), with at least SE_SHUFFLE_MIN_FIFTY
+ * plies since a capture or pawn move and no null move in the last five plies. Such a move isn't tested for singularity: in a blockade where one side shuffles with
+ * one or two moves, singular extensions of them every other ply kept the depth from falling until
+ * ply 2 * root depth, and the search exploded.
+ */
+static bool is_shuffling(const board_t* board, const search_state_t* search_state, move_t mv) {
+    const int ply = search_state->ply;
+    if (get_capture_flag(mv) || get_promoted_piece(mv) || board->fifty_move < SE_SHUFFLE_MIN_FIFTY ||
+        ply < SE_SHUFFLE_MIN_PLY) {
+        return false;
+    }
+    for (int i = 1; i <= 5 && i <= ply; i++) {
+        if (search_state->path_moves[ply - i] == 0) return false;
+    }
+    const move_t own_previous = search_state->path_moves[ply - 2];
+    const move_t own_before = search_state->path_moves[ply - 4];
+    return get_source_square(mv) == get_target_square(own_previous) &&
+           get_source_square(own_previous) == get_target_square(own_before);
+}
+
 /* The singular margin in margin units (SE_MARGIN_SCALE / 10 cp each): depth, or (depth * SE_EXACT_MUL + 127) / 128
  * for an exact entry (more reliable, so a tighter window). */
 int singular_margin_ref(int depth, bool exact) {
@@ -1752,7 +1774,7 @@ static int negamax_node(int alpha,
      */
     int extension = 0;
     if (!excluded_move && ply > 0 && tt_move && !VERIFY_PLAIN && tt_hit && move_is_pseudo_legal(board, tt_move) &&
-        can_singular_extend(depth, tt.depth, tt.type, tt.score)) {
+        can_singular_extend(depth, tt.depth, tt.type, tt.score) && !is_shuffling(board, search_state, tt_move)) {
         /* The node's TT entry as read at entry (a ProbCut search may have written to it since). */
         const int margin_ref = singular_margin_ref(depth, tt.type == tt_exact);
         const int s_beta = singular_beta(tt.score, margin_ref);

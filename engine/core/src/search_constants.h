@@ -178,6 +178,8 @@ void init_lmr_table();
                                  /* the PV) when its TT score is at or above beta...                         */
 #define SE_CUT_NODE_NEG 2        /* ...this many at a cut node...                                            */
 #define SE_TT_ALPHA_NEG 1        /* ...this many when its TT score is at or below alpha.                     */
+#define SE_SHUFFLE_MIN_FIFTY 10  /* No singular test for a shuffling TT move (is_shuffling): at least this   */
+#define SE_SHUFFLE_MIN_PLY 4     /* many plies without a capture or pawn move, from this ply.               */
 
 /* Move ordering (score_move), highest first. Each category is an offset, the bands mustn't overlap. */
 #define TT_MOVE_SCORE 1000000000 /* The TT move...                                                           */
