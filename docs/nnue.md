@@ -13,7 +13,7 @@ HalfKAv2_hm (22528) -> 768 per side -> pairwise -> concat (768) -> 16 -> [CReLU,
                                                    \__ one of 32 layer stacks: piece count x queens __/
 ```
 
-`models/tiki-2026-11-29.nnue` is version 9. The networks up to `tiki-2026-11-21.nnue` are version 6 (512 per
+`models/tiki-2026-12-06.nnue` and `tiki-2026-11-29.nnue` are version 9. The networks up to `tiki-2026-11-21.nnue` are version 6 (512 per
 side, one hidden layer: 512 -> 16 -> CReLU -> 1) or older and need an engine from before version 9; versions 7 and 8 were the same layer
 stack as 9 with PawnPairs features, 512 wide (not released). Builds that embed a network pass over every other
 version (CMake reads each file's version).
@@ -289,7 +289,23 @@ tests check that both compute the same features and the same integer evaluation.
 
 ## The current network
 
-`models/tiki-2026-11-29.nnue` (format version 9): 16.98B positions from three sources:
+`models/tiki-2026-12-06.nnue` (format version 9) is `tiki-2026-11-29.nnue` (below; epoch 150, before its neurons
+were reordered) fine-tuned with tiki's own self-play positions mixed in:
+
+- 6.46M positions from `tiki datagen` games (depth 12, UHO openings), scored by Stockfish 19 at 100k nodes and
+  mapped onto 1M nodes, with exact scores for the positions with 6 or fewer pieces the tablebases hold, split by
+  whole game (`training/split_datagen.py`) into 4.37M general positions, 2.09M middlegame positions (non-pawn
+  material 20+ and Stockfish's score at least 100) and 134k for validation;
+- each of the two sets is 25% of the positions drawn (`--share`), the rest from 11-29's three sources below.
+
+10 epochs of 30M positions, learning rate 1e-4 falling to 1e-6 (cosine), `--wdl 0`, loss power 2, epoch 10 is
+the network, reordered by `training/permute_net.py` (nonzero groups 36% to 28%, about 1% fewer cycles). The datagen positions bring its scores closer to Stockfish's: against
+games scored by Stockfish at 1M nodes, the ratio of Stockfish's score to the network's falls from 1.28 to 1.13
+(1.46 to 1.18 in openings and middlegames), with no measurable change in how well it orders positions. In an SPRT
+[0, 5] at 8+0.08 it beat the same fine-tune without the datagen positions by **+11.0 ± 6.0 Elo** (4,516 games,
+both sides the same engine, neither network reordered). It hasn't played gauntlets yet; the [README](../README.md#strength)'s are 11-29's.
+
+`tiki-2026-11-29.nnue` (format version 9): 16.98B positions from three sources:
 
 - 46 months of Lichess games (2023-01 to 2026-10) between players rated 2000+, Syzygy-corrected, each month
   rescaled to the same scale (`s` 335), and the labels mapped onto Stockfish 19 at 1M nodes

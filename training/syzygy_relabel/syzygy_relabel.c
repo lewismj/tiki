@@ -7,7 +7,11 @@
  *
  * IN is a TIKIBIN1 file or a directory of them (every *.bin, .part files left out); OUT is the file or
  * directory to write. The output has the same records in the same order: only the result byte of
- * the positions the tables cover changes, the score (the search's) is kept. Each file is written
+ * the positions the tables cover changes, and the score (the search's) is kept unless --rescore N is
+ * given. With it, a tablebase draw is scored 0, a win scored below N is scored N, and a loss scored
+ * above -N is scored -N: a search score is only as good as the eval behind it, which can misjudge an
+ * ending badly (a drawn fortress scored as a clear win), and a trainer that learns from the score
+ * alone learns the misjudgement. Each file is written
  * via <out>.part and renamed when complete; outputs that already exist are skipped (--force
  * rewrites them), so an interrupted run can be started again.
  *
@@ -51,6 +55,7 @@
 #define RECORD 68
 #define SLOTS 32
 #define PAD 0xFFFF
+#define SCORE_OFFSET 64
 #define RESULT_OFFSET 66
 #define SIDE_OFFSET 67
 #define BLOCK_RECORDS (1u << 20)   /* records read, relabelled and written at a time: 68 MB */
@@ -72,12 +77,14 @@ typedef struct {
     uint64_t failed;           /* the probe failed (no table for the material, or not a position) */
     uint64_t probed;           /* relabelled: covered less the above */
     uint64_t changed;          /* probed and given a different result */
+    uint64_t rescored;         /* probed and given a different score (--rescore) */
     uint64_t matrix[3][3];     /* [game result][tablebase result], probed positions */
     uint64_t by_pieces[SLOTS + 1][2];  /* [piece count] probed, changed */
 } stats_t;
 
 static unsigned opt_max_pieces;
 static unsigned opt_threads;
+static int opt_rescore;    /* --rescore N, 0 when not given */
 static bool opt_stats_only;
 static bool opt_force;
 
@@ -89,6 +96,7 @@ static void stats_add(stats_t* to, const stats_t* from) {
     to->failed += from->failed;
     to->probed += from->probed;
     to->changed += from->changed;
+    to->rescored += from->rescored;
     for (int i = 0; i < 3; i++)
         for (int j = 0; j < 3; j++) to->matrix[i][j] += from->matrix[i][j];
     for (int n = 0; n <= SLOTS; n++) {
@@ -202,6 +210,18 @@ static void relabel_record(uint8_t* record, stats_t* stats) {
         stats->changed++;
         stats->by_pieces[pieces][1]++;
     }
+    if (opt_rescore > 0) {
+        const int old_score = (int16_t) (record[SCORE_OFFSET] | record[SCORE_OFFSET + 1] << 8);
+        const int score = result == 1 ? 0
+                        : result == 2 ? (old_score < opt_rescore ? opt_rescore : old_score)
+                        : (old_score > -opt_rescore ? -opt_rescore : old_score);
+        if (score != old_score) {
+            const uint16_t bits = (uint16_t) (int16_t) score;
+            record[SCORE_OFFSET] = (uint8_t) (bits & 0xFF);
+            record[SCORE_OFFSET + 1] = (uint8_t) (bits >> 8);
+            stats->rescored++;
+        }
+    }
 }
 
 typedef struct {
@@ -245,12 +265,13 @@ static double now(void) {
 }
 
 static void print_file_stats(const char* name, const stats_t* s, double seconds) {
-    printf("%s: %llu records, %llu probed (%.2f%%), %llu changed (%.2f%% of probed); "
+    printf("%s: %llu records, %llu probed (%.2f%%), %llu changed (%.2f%% of probed), %llu rescored; "
            "left unchanged: castling %llu, en passant %llu, failed %llu; %.0f s\n",
            name, (unsigned long long) s->records, (unsigned long long) s->probed,
            s->records ? 100.0 * s->probed / s->records : 0.0, (unsigned long long) s->changed,
-           s->probed ? 100.0 * s->changed / s->probed : 0.0, (unsigned long long) s->castling,
-           (unsigned long long) s->en_passant, (unsigned long long) s->failed, seconds);
+           s->probed ? 100.0 * s->changed / s->probed : 0.0, (unsigned long long) s->rescored,
+           (unsigned long long) s->castling, (unsigned long long) s->en_passant, (unsigned long long) s->failed,
+           seconds);
     fflush(stdout);
 }
 
@@ -354,9 +375,11 @@ static void print_totals(const stats_t* s, unsigned files) {
     printf("\ntotal (%u file%s): %llu records, %llu with at most %u pieces (%.2f%%)\n", files, files == 1 ? "" : "s",
            (unsigned long long) s->records, (unsigned long long) s->covered, opt_max_pieces,
            s->records ? 100.0 * s->covered / s->records : 0.0);
-    printf("  probed %llu, changed %llu (%.2f%% of probed); left unchanged: castling %llu, en passant %llu, failed %llu\n",
+    printf("  probed %llu, changed %llu (%.2f%% of probed), rescored %llu; "
+           "left unchanged: castling %llu, en passant %llu, failed %llu\n",
            (unsigned long long) s->probed, (unsigned long long) s->changed,
-           s->probed ? 100.0 * s->changed / s->probed : 0.0, (unsigned long long) s->castling,
+           s->probed ? 100.0 * s->changed / s->probed : 0.0, (unsigned long long) s->rescored,
+           (unsigned long long) s->castling,
            (unsigned long long) s->en_passant, (unsigned long long) s->failed);
     printf("\n  game result vs tablebase (probed positions, side to move):\n");
     printf("  %-10s %14s %14s %14s\n", "", "tb loss", "tb draw", "tb win");
@@ -370,10 +393,11 @@ static void print_totals(const stats_t* s, unsigned files) {
             printf("  %-7d %14llu %14llu %8.2f%%\n", n, (unsigned long long) s->by_pieces[n][0],
                    (unsigned long long) s->by_pieces[n][1], 100.0 * s->by_pieces[n][1] / s->by_pieces[n][0]);
     /* One line for scripts (tests/compare.py). */
-    printf("\nstats: records=%llu covered=%llu castling=%llu en_passant=%llu failed=%llu probed=%llu changed=%llu\n",
+    printf("\nstats: records=%llu covered=%llu castling=%llu en_passant=%llu failed=%llu probed=%llu changed=%llu "
+           "rescored=%llu\n",
            (unsigned long long) s->records, (unsigned long long) s->covered, (unsigned long long) s->castling,
            (unsigned long long) s->en_passant, (unsigned long long) s->failed, (unsigned long long) s->probed,
-           (unsigned long long) s->changed);
+           (unsigned long long) s->changed, (unsigned long long) s->rescored);
 }
 
 static void usage(void) {
@@ -386,6 +410,7 @@ static void usage(void) {
             "  --tb DIR          Syzygy WDL tables (.rtbw); several directories separated by ':'\n"
             "  --max-pieces N    relabel positions with at most N pieces (default: the largest tables found)\n"
             "  --threads N       probing threads (default 4)\n"
+            "  --rescore N       also the score: 0 for a draw, at least N for a win, at most -N for a loss\n"
             "  --stats-only      count what would change, write nothing\n"
             "  --force           rewrite outputs that already exist\n");
     exit(2);
@@ -402,6 +427,10 @@ int main(int argc, char** argv) {
         if (!strcmp(a, "--tb") && i + 1 < argc) tb = argv[++i];
         else if (!strcmp(a, "--max-pieces") && i + 1 < argc) max_pieces = atoi(argv[++i]);
         else if (!strcmp(a, "--threads") && i + 1 < argc) opt_threads = (unsigned) atoi(argv[++i]);
+        else if (!strcmp(a, "--rescore") && i + 1 < argc) {
+            opt_rescore = atoi(argv[++i]);
+            if (opt_rescore < 1 || opt_rescore > 32767) usage();
+        }
         else if (!strcmp(a, "--stats-only")) opt_stats_only = true;
         else if (!strcmp(a, "--force")) opt_force = true;
         else if (a[0] == '-' && a[1] == '-') usage();
@@ -420,6 +449,7 @@ int main(int argc, char** argv) {
         return 1;
     } else opt_max_pieces = (unsigned) max_pieces;
     printf("tables: up to %u pieces (%s), relabelling positions with at most %u\n", TB_LARGEST, tb, opt_max_pieces);
+    if (opt_rescore > 0) printf("rescoring: draws 0, wins at least %d, losses at most %d\n", opt_rescore, -opt_rescore);
 
     const char* in = paths[0];
     const char* out = opt_stats_only ? NULL : paths[1];

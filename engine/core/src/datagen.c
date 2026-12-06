@@ -9,6 +9,7 @@
 #include "search_state.h"
 #include "transposition.h"
 #include "random.h"
+#include "syzygy.h"
 #include "uci.h"
 
 #define DATAGEN_MAX_PLIES 1000
@@ -127,6 +128,17 @@ static void start_command(char* command, size_t size, const datagen_book_t* book
     snprintf(command, size, "position fen %s moves", line);
 }
 
+/* Records the position at 'ply' with 'score' for the side to move (the result is filled in at the end). */
+static void save_position(const board_t* board, datagen_format_t format, int ply, int score,
+                          datagen_position_t* position) {
+    if (format == datagen_binary) {
+        encode_record(board, score, position->record);
+    } else {
+        board_to_fen(board, 1 + ply / 2, position->fen, sizeof(position->fen));
+    }
+    position->score = board->side == white ? score : -score;
+}
+
 /* Plays one game, returns positions written (0 if the random opening ended the game, or the game
  * was discarded: then 'discarded' is set). */
 static uint64_t play_game(FILE* out, const datagen_options_t* options, uint32_t* rng, uint32_t* book_rng,
@@ -165,6 +177,17 @@ static uint64_t play_game(FILE* out, const datagen_options_t* options, uint32_t*
         }
         if (is_draw(board, search_state) || ply >= max_plies) break;
 
+        /* In the tablebases (when loaded), the game's result is known: it ends, with the position
+         * recorded at the tables' score unless in check (datagen.h). */
+        int wdl;
+        const bool in_tables = syzygy_rank_root(board) && syzygy_root_wdl(&wdl);
+        syzygy_end_search();
+        if (in_tables) {
+            if (!check) save_position(board, options->format, ply, wdl * DATAGEN_TB_WIN_SCORE, &positions[recorded++]);
+            result = wdl == 0 ? 0.5 : (wdl > 0) == (board->side == white) ? 1.0 : 0.0;
+            break;
+        }
+
         clear_pv_table(search_state);
         tt_new_search();
         reset_time_control(&limits);
@@ -193,13 +216,7 @@ static uint64_t play_game(FILE* out, const datagen_options_t* options, uint32_t*
         }
 
         if (!check && !get_capture_flag(mv) && !get_promoted_piece(mv)) {
-            if (options->format == datagen_binary) {
-                encode_record(board, search_state->score, positions[recorded].record);
-            } else {
-                board_to_fen(board, 1 + ply / 2, positions[recorded].fen, sizeof(positions[recorded].fen));
-            }
-            positions[recorded].score = score;
-            recorded++;
+            save_position(board, options->format, ply, search_state->score, &positions[recorded++]);
         }
 
         append_move(command, sizeof(command), mv);

@@ -5,6 +5,7 @@
 #include "../include/core/tiki.h"
 #include "datagen.h"
 #include "board.h"
+#include "syzygy.h"
 #include "uci.h"
 #include "nnue/nnue.h"
 
@@ -16,6 +17,7 @@ static bool is_binary_path(const char* path) {
 }
 
 int64_t datagen_to_file(const char* path, const datagen_settings_t* settings) {
+    if (settings->syzygy != NULL && syzygy_init(settings->syzygy) == 0) return -4;
     datagen_book_t book;
     if (settings->book != NULL && !datagen_open_book(settings->book, &book)) return -3;
 

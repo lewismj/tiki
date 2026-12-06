@@ -854,6 +854,10 @@ static inline_always void search_pop_move(board_t* board, search_state_t* search
  * the true score is on that side of it (an exact score, a lower bound above the eval or an upper
  * bound below it). Not mate scores, which aren't an estimate of the position.
  */
+int fifty_move_scaled(int eval, int fifty_move) {
+    return eval * (FIFTY_MOVE_EVAL_SCALE - (fifty_move > 0 ? fifty_move : 0)) / FIFTY_MOVE_EVAL_SCALE;
+}
+
 int adjusted_eval(int eval, const tt_info_t* tt) {
     if (tt == NULL || tt->type == tt_none || is_mate_score(tt->score)) return eval;
     if (tt->type == tt_exact || (tt->type == tt_beta && tt->score > eval) || (tt->type == tt_alpha && tt->score < eval))
@@ -942,7 +946,8 @@ static int quiescence_node(int alpha, int beta, board_t* board, search_state_t* 
         raw_eval = tt_hit && tt.eval != TT_EVAL_NONE ? tt.eval : evaluation(board, &search_state->nnue);
         if (!tt_hit) tt_save(board->hash, tt_none, 0, ply, 0, 0, raw_eval);
         best_score = VERIFY_PLAIN ? raw_eval
-                                  : adjusted_eval(raw_eval + eval_correction(board, search_state), tt_hit ? &tt : NULL);
+                                  : adjusted_eval(fifty_move_scaled(raw_eval + eval_correction(board, search_state),
+                                                                    board->fifty_move), tt_hit ? &tt : NULL);
         if (best_score >= beta)
             return VERIFY_PLAIN ? best_score
                                 : (int) (((int64_t) best_score * (1024 - QS_STAND_PAT_BLEND) + (int64_t) beta * QS_STAND_PAT_BLEND) / 1024);
@@ -1285,11 +1290,12 @@ static move_t picker_next(move_picker_t* picker) {
  * thread the search is unchanged (the step size is tuned for it).
  */
 static inline_always void learn_correction(search_state_t* search_state, int side, const int indices[CORR_TABLES],
-                                           int depth, int score, int raw_eval, int corrected_eval,
+                                           int depth, int score, int raw_eval, int corrected_eval, int fifty_move,
                                            tt_entry_type bound, move_t best_move) {
     if (is_mate_score(score)) return;
     if (best_move && (get_capture_flag(best_move) || get_promoted_piece(best_move))) return;
-    if (search_state->corr_shared) corrected_eval = raw_eval + correction_at(search_state, side, indices);
+    if (search_state->corr_shared)
+        corrected_eval = fifty_move_scaled(raw_eval + correction_at(search_state, side, indices), fifty_move);
     if (bound == tt_beta && score <= corrected_eval) return;
     if (bound == tt_alpha && score >= corrected_eval) return;
     update_correction_at(search_state, side, indices, depth, score - corrected_eval);
@@ -1614,7 +1620,8 @@ static int negamax_node(int alpha,
 
     /* Not meaningful in check, every move is searched there anyway. The network's eval is taken
      * from the TT when it's there ('raw_eval', what's saved), corrected by the correction history
-     * ('corrected_eval', learnt from below), then replaced by the TT score when its bound says the
+     * ('corrected_eval', learnt from below) and scaled by the fifty-move count (fifty_move_scaled), then
+     * replaced by the TT score when its bound says the
      * true score is on that side of it (adjusted_eval). The correction is looked up in check too: its
      * size also sets how much late moves are reduced (lmr_reduction). */
     int raw_eval = TT_EVAL_NONE;
@@ -1626,7 +1633,7 @@ static int negamax_node(int alpha,
         raw_eval = tt_hit && tt.eval != TT_EVAL_NONE ? tt.eval : evaluation(board, &search_state->nnue);
         /* A new position's eval is saved straight away, nodes pruned before their search keep it. */
         if (!tt_hit && !excluded_move) tt_save(board->hash, tt_none, 0, search_state->ply, 0, 0, raw_eval);
-        corrected_eval = raw_eval + correction;
+        corrected_eval = VERIFY_PLAIN ? raw_eval : fifty_move_scaled(raw_eval + correction, board->fifty_move);
     }
     const int static_eval = in_check ? -INF : VERIFY_PLAIN ? corrected_eval : adjusted_eval(corrected_eval, tt_hit ? &tt : NULL);
 
@@ -2087,7 +2094,7 @@ static int negamax_node(int alpha,
                 if (!excluded_move) {
                     tt_save(board->hash, tt_beta, depth, search_state->ply, score, mv, raw_eval);
                     if (!in_check) learn_correction(search_state, board->side, corr_idx, depth, score, raw_eval,
-                                                    corrected_eval, tt_beta, mv);
+                                                    corrected_eval, board->fifty_move, tt_beta, mv);
                 }
                 /* A quiet best move updates the quiet history (quiet_history_update) and becomes the
                  * killer. */
@@ -2147,11 +2154,11 @@ static int negamax_node(int alpha,
     if (alpha > alpha_orig) {
         tt_save(board->hash, tt_exact, depth, search_state->ply, best_score, best_move, raw_eval);
         if (!in_check) learn_correction(search_state, board->side, corr_idx, depth, best_score, raw_eval,
-                                        corrected_eval, tt_exact, best_move);
+                                        corrected_eval, board->fifty_move, tt_exact, best_move);
     } else {
         tt_save(board->hash, tt_alpha, depth, search_state->ply, best_score, 0, raw_eval);
         if (!in_check) learn_correction(search_state, board->side, corr_idx, depth, best_score, raw_eval,
-                                        corrected_eval, tt_alpha, 0);
+                                        corrected_eval, board->fifty_move, tt_alpha, 0);
     }
 
     return best_score;

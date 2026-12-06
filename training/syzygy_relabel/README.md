@@ -1,8 +1,11 @@
 # syzygy_relabel
 
 Replaces the game result of tiki's training positions (`TIKIBIN1`, see `../tiki_nnue/binary.py`) with the
-Syzygy tablebase result, for the positions the tables cover. The score (the search's) is kept; only the result
-byte changes. Lichess games are often won or lost from tablebase draws, and drawn from won positions, so in the
+Syzygy tablebase result, for the positions the tables cover. The score (the search's) is kept unless `--rescore N`
+is given: then a tablebase draw is scored 0, a win scored below N gets N and a loss above -N gets -N. Training on
+scores alone (wdl 0) ignores the result byte, so without it a misjudged ending (a drawn fortress the search scored
+as a clear win) keeps its wrong score. `--rescore 1000` matches the score `tiki datagen --syzygy` records for a
+tablebase win. Lichess games are often won or lost from tablebase draws, and drawn from won positions, so in the
 endgame the game result is often wrong: in 2026-09, 30% of the positions with at most 5 pieces.
 
 The tables are probed with [Fathom](https://github.com/jdart1/Fathom) (MIT licence), which the Makefile
@@ -38,6 +41,7 @@ implementation) and compare the outputs byte for byte, with one and with three t
 | `--tb DIR` | required | Syzygy WDL tables (`.rtbw`), several directories separated by `:` |
 | `--max-pieces N` | largest tables found | relabel positions with at most N pieces |
 | `--threads N` | 4 | probing threads |
+| `--rescore N` | | also change the score: 0 for a draw, at least N for a win, at most -N for a loss |
 | `--stats-only` | | count what would change, write nothing |
 | `--force` | | rewrite outputs that already exist |
 

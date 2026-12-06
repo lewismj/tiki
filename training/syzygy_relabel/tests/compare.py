@@ -1,13 +1,14 @@
 """Checks syzygy_relabel against python-chess's own Syzygy prober (chess.syzygy), record for record.
 
     python3 tests/compare.py <syzygy_relabel> --tb DIR [--positions N] [--seed S] [--max-pieces N]
-                             [--bin FILE --records N]
+                             [--bin FILE --records N] [--rescore N]
 
 Without --bin it generates random positions with the cases a relabeller can get wrong: every piece
 type and count up to --max-pieces (default 5), both sides to move, positions that might castle
 (king and rook on their starting squares), positions where an en passant capture may be possible,
 and positions with too many pieces to probe. With --bin it takes the first --records records of a
-real data file instead. Each set is relabelled by both, and the outputs and counts compared.
+real data file instead. Each set is relabelled by both, without and with --rescore (default 1000),
+and the outputs and counts compared.
 """
 import argparse
 import os
@@ -88,9 +89,16 @@ def result_of(wdl):
     return 2 if wdl == 2 else 0 if wdl == -2 else 1
 
 
-def expected(records, tablebase, max_pieces):
-    """The relabelled records and the counts, as syzygy_relabel should produce them."""
-    counts = dict(records=0, covered=0, castling=0, en_passant=0, failed=0, probed=0, changed=0)
+def rescored(score, result, floor):
+    """The score --rescore 'floor' gives a probed position: 0 for a draw, at least 'floor' for a win."""
+    if result == 1:
+        return 0
+    return max(score, floor) if result == 2 else min(score, -floor)
+
+
+def expected(records, tablebase, max_pieces, rescore):
+    """The relabelled records and the counts, as syzygy_relabel should produce them (rescore 0: no --rescore)."""
+    counts = dict(records=0, covered=0, castling=0, en_passant=0, failed=0, probed=0, changed=0, rescored=0)
     out = []
     for record in records:
         counts["records"] += 1
@@ -123,6 +131,12 @@ def expected(records, tablebase, max_pieces):
         if result != record[66]:
             counts["changed"] += 1
             record = record[:66] + bytes([result]) + record[67:]
+        if rescore:
+            score = int.from_bytes(record[64:66], "little", signed=True)
+            new_score = rescored(score, result, rescore)
+            if new_score != score:
+                counts["rescored"] += 1
+                record = record[:64] + new_score.to_bytes(2, "little", signed=True) + record[66:]
         out.append(record)
     return out, counts
 
@@ -193,15 +207,17 @@ def big_board(rng):
     return chess.Board(board.fen())
 
 
-def run(tool, tb, records, max_pieces, threads, workdir, name):
+def run(tool, tb, records, max_pieces, rescore, threads, workdir, name):
     source = os.path.join(workdir, name + ".bin")
     target = os.path.join(workdir, name + "-tb.bin")
     with open(source, "wb") as f:
         f.write(MAGIC + b"".join(records))
     if os.path.exists(target):
         os.remove(target)
-    proc = subprocess.run([tool, "--tb", tb, "--max-pieces", str(max_pieces), "--threads", str(threads), source, target],
-                          capture_output=True, text=True)
+    command = [tool, "--tb", tb, "--max-pieces", str(max_pieces), "--threads", str(threads)]
+    if rescore:
+        command += ["--rescore", str(rescore)]
+    proc = subprocess.run(command + [source, target], capture_output=True, text=True)
     if proc.returncode != 0:
         sys.exit(f"{name}: syzygy_relabel failed:\n{proc.stdout}\n{proc.stderr}")
     with open(target, "rb") as f:
@@ -224,6 +240,7 @@ def main():
     parser.add_argument("--max-pieces", type=int, default=5)
     parser.add_argument("--bin", help="a real TIKIBIN1 file to take records from instead")
     parser.add_argument("--records", type=int, default=1_000_000, help="records taken from --bin")
+    parser.add_argument("--rescore", type=int, default=1000, help="each set is also checked with --rescore this")
     args = parser.parse_args()
 
     tablebase = chess.syzygy.open_tablebase(args.tb)
@@ -245,11 +262,15 @@ def main():
                     records.append(encode(board, rng.randint(-3000, 3000), rng.randrange(3)))
                 sets.append((f"random-{args.seed}-{round_}", records))
 
-        for name, records in sets:
-            want, want_counts = expected(records, tablebase, args.max_pieces)
+        runs = [(name, records, rescore) for name, records in sets for rescore in (0, args.rescore)]
+        for set_name, records, rescore in runs:
+            name = f"{set_name}-rescore{rescore}" if rescore else set_name
+            want, want_counts = expected(records, tablebase, args.max_pieces, rescore)
             for threads in (1, 3):
-                got, got_counts = run(args.tool, args.tb, records, args.max_pieces, threads, workdir, f"{name}-t{threads}")
-                summary = ", ".join(f"{k} {want_counts[k]}" for k in ("records", "probed", "changed", "castling", "en_passant", "failed"))
+                got, got_counts = run(args.tool, args.tb, records, args.max_pieces, rescore, threads, workdir,
+                                      f"{name}-t{threads}")
+                summary = ", ".join(f"{k} {want_counts[k]}" for k in
+                                    ("records", "probed", "changed", "rescored", "castling", "en_passant", "failed"))
                 bad = [i for i, (a, b) in enumerate(zip(want, got)) if a != b]
                 count_diff = {k: (want_counts[k], got_counts.get(k)) for k in want_counts if want_counts[k] != got_counts.get(k)}
                 if len(got) != len(want) or bad or count_diff:
@@ -259,7 +280,8 @@ def main():
                         print(f"  {len(got)} records written, {len(want)} expected")
                     for i in bad[:5]:
                         board = decode(records[i])
-                        print(f"  record {i}: {board.fen()} game {records[i][66]} -> expected {want[i][66]}, got {got[i][66]}")
+                        print(f"  record {i}: {board.fen()} game {records[i][66]} -> expected {want[i][66]}, got {got[i][66]}; "
+                              f"score {records[i][64:66].hex()} -> expected {want[i][64:66].hex()}, got {got[i][64:66].hex()}")
                     if count_diff:
                         print(f"  counts (expected, got): {count_diff}")
                 else:

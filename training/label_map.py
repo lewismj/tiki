@@ -5,6 +5,8 @@
     python3 label_map.py fit scored.jsonl --out lichess-map.json
     python3 label_map.py apply /mnt/f/lichess2/data-2000-s100-tb-s335 /mnt/f/lichess2/data-mapped --map lichess-map.json
     python3 label_map.py compare scored-1m.jsonl scored-100k.jsonl
+    python3 label_map.py relabel /mnt/f/datagen /mnt/f/datagen-sf --map map-100k-1m.json --engine stockfish \
+        --nodes 100000 --workers 11
 
 Lichess's evaluations come from many Stockfish versions searched to different depths, and their scale
 isn't Stockfish 19's: above 150 cp they are about 0.75 of its score at 1M nodes, while Fishtest's
@@ -29,6 +31,14 @@ apply    every score of every file replaced by the curve's value, rounded, as re
          are checked to be unchanged afterwards.
 compare  two scored samples of the same positions (e.g. at two node counts): by band, the median
          ratio of their scores and their rank correlation.
+relabel  every record of the .bin files scored by the engine (as score does) and written to the target
+         directory with that score through --map, within +-cap (a mate scores the cap; a position the
+         engine can't score is left out). Pieces, result and side to move are checked unchanged. The
+         scores are kept per file in <target>/<name>.scores as they come in, so the run can be stopped
+         at any time (a reboot included) and resumed by running it again; a finished file is skipped.
+         The engine has no tablebases, as when the map was fitted (and Stockfish reloads them at every
+         ucinewgame, seconds from a hard disk): for exact scores of the positions the tables hold, run
+         syzygy_relabel --rescore on the output.
 
 The trainer learns, for each position, the average win probability p = sigmoid(score / 400) of its
 targets (model.SCALE). So a good map makes the labels right on average for a given engine score: over
@@ -262,6 +272,142 @@ def score_sample(sample_path, out_path, engine, nodes, workers, console):
                 rate = finished / (time.time() - start)
                 console.print(f"  {finished:,} / {len(todo):,}, {rate:.1f} per second, "
                               f"{(len(todo) - finished) / rate / 3600:.1f} h left")
+
+
+# --- relabel ---------------------------------------------------------------------------------------
+
+RELABEL_BLOCK = 1 << 16          # Records turned into FENs and handed to the engines at a time.
+RELABEL_FLUSH = 200              # Scores written between flushes of a .scores file.
+
+
+def _search_indexed(item):
+    """(index, cp, mate, error) for an (index, FEN), restarting an engine that dies as _search does."""
+    global _engine
+    index, fen = item
+    try:
+        cp, mate = _engine.search(fen)
+    except RuntimeError as error:
+        _engine = Engine(_engine.path, _engine.nodes)
+        return index, None, None, str(error)
+    return index, cp, mate, None
+
+
+def records_in(path):
+    """Whole records in a binary file, ignoring a partial one at its end (a file datagen is still writing)."""
+    with open(path, "rb") as file:
+        if file.read(len(binary.MAGIC)) != binary.MAGIC:
+            raise ValueError(f"{path}: not a tiki binary data file")
+    return (os.path.getsize(path) - len(binary.MAGIC)) // binary.RECORD.itemsize
+
+
+def read_scores(path):
+    """A .scores file: (records, {index: (cp, mate, error)}). A last line cut short (a crash while it was
+    written) is removed from the file, so appending carries on cleanly."""
+    with open(path, "rb") as file:
+        data = file.read()
+    if data and not data.endswith(b"\n"):
+        data = data[:data.rfind(b"\n") + 1]
+        with open(path, "r+b") as file:
+            file.truncate(len(data))
+    lines = data.decode().splitlines()
+    header = json.loads(lines[0])
+    scores = {}
+    for line in lines[1:]:
+        row = json.loads(line)
+        scores[row[0]] = (row[1], row[2], row[3] if len(row) > 3 else None)
+    return header["records"], scores
+
+
+def final_score(cp, mate, curve, cap):
+    """A record's new score: the engine's centipawns through the curve, within +-cap; a mate at +-cap.
+    None for a position the engine couldn't score."""
+    if mate is not None:
+        return cap if mate > 0 else -cap
+    if cp is None:
+        return None
+    value = mapped(np.array(curve["table"], np.float64), [cp], curve["max_label"])[0]
+    return int(np.clip(np.rint(value), -cap, cap))
+
+
+def write_relabelled(source, target, records, scores, curve, cap):
+    """Writes the first 'records' records of 'source' to 'target' (via .part) with their new scores, leaving
+    out those the engine couldn't score, and checks that everything but the scores matches the source.
+    Returns (written, left out)."""
+    rows = np.memmap(source, dtype=binary.RECORD, mode="r", offset=len(binary.MAGIC), shape=(records,))
+    keep = np.zeros(records, bool)
+    new = np.zeros(records, "<i2")
+    for index, (cp, mate, _) in scores.items():
+        score = final_score(cp, mate, curve, cap)
+        if score is not None:
+            keep[index], new[index] = True, score
+    out = np.array(rows[keep])
+    del rows
+    out["score"] = new[keep]
+    partial = target + ".part"
+    with open(partial, "wb") as file:
+        file.write(binary.MAGIC)
+        file.write(out.tobytes())
+    written = np.memmap(partial, dtype=binary.RECORD, mode="r", offset=len(binary.MAGIC), shape=(len(out),))
+    original = np.memmap(source, dtype=binary.RECORD, mode="r", offset=len(binary.MAGIC), shape=(records,))
+    same = all(np.array_equal(original[keep][field], written[field]) for field in ("pieces", "result", "side"))
+    del written, original                  # Every view of the maps: Windows can't rename a mapped file.
+    if not same:
+        raise RuntimeError(f"{partial}: pieces, result or side differ from {source}")
+    os.replace(partial, target)
+    return len(out), records - len(out)
+
+
+def relabel(sources, target_dir, search_all, curve, cap, nodes, console):
+    """Scores every record of each source with the engine and writes it to target_dir with the new scores.
+
+    Per source, the scores go to target_dir/<name>.scores as they come in (a header with the number of
+    records the source had when its scoring started, then one [index, cp, mate, error] line per record), so
+    a stopped run resumes where it was: run it again. A source that has grown since (datagen still writing)
+    is only relabelled up to that number. When a source is fully scored, target_dir/<name> is written and
+    the source is skipped from then on. 'search_all' maps an iterable of (index, FEN) to (index, cp, mate,
+    error) in any order (a pool of engines)."""
+    os.makedirs(target_dir, exist_ok=True)
+    totals = {"written": 0, "left_out": 0}
+    for source in sources:
+        name = os.path.basename(source)
+        target = os.path.join(target_dir, name)
+        if os.path.exists(target):
+            console.print(f"{name}: done, skipped")
+            continue
+        scores_path = target + ".scores"
+        if os.path.exists(scores_path):
+            records, scores = read_scores(scores_path)
+        else:
+            records, scores = records_in(source), {}
+            with open(scores_path, "w") as file:
+                file.write(json.dumps({"source": name, "records": records, "nodes": nodes}) + "\n")
+        if records_in(source) > records:
+            console.print(f"{name}: {records_in(source) - records:,} records added since scoring started, "
+                          f"left out (relabelled up to {records:,})")
+        todo = records - len(scores)
+        console.print(f"{name}: {records:,} records, {len(scores):,} already scored, {todo:,} to score")
+        start, finished = time.time(), 0
+        rows = np.memmap(source, dtype=binary.RECORD, mode="r", offset=len(binary.MAGIC), shape=(records,))
+        with open(scores_path, "a") as out:
+            for block in range(0, records, RELABEL_BLOCK):
+                items = [(i, fen_of(rows[i])) for i in range(block, min(block + RELABEL_BLOCK, records))
+                         if i not in scores]
+                for index, cp, mate, error in search_all(items):
+                    scores[index] = (cp, mate, error)
+                    out.write(json.dumps([index, cp, mate] + ([error] if error else [])) + "\n")
+                    finished += 1
+                    if finished % RELABEL_FLUSH == 0:
+                        out.flush()
+                    if finished % 10000 == 0:
+                        rate = finished / (time.time() - start)
+                        console.print(f"  {name}: {len(scores):,} / {records:,}, {rate:.1f} per second, "
+                                      f"{(todo - finished) / rate / 3600:.1f} h left in this file")
+        del rows
+        written, left_out = write_relabelled(source, target, records, scores, curve, cap)
+        totals["written"] += written
+        totals["left_out"] += left_out
+        console.print(f"{name}: {written:,} records written, {left_out:,} left out (no score) -> {target}")
+    return totals
 
 
 # --- fit -------------------------------------------------------------------------------------------
@@ -551,6 +697,14 @@ def main():
     apply.add_argument("target", help="the output file or directory")
     apply.add_argument("--map", required=True)
     apply.add_argument("--force", action="store_true", help="rewrite outputs that already exist")
+    rel = commands.add_parser("relabel", help="every record scored by the engine, through a map (resumable)")
+    rel.add_argument("source", help="a .bin file or a directory of them")
+    rel.add_argument("target", help="the output directory (also holds the .scores files to resume from)")
+    rel.add_argument("--map", required=True, help="the curve from the engine's scores at --nodes to the scale wanted")
+    rel.add_argument("--engine", required=True, help="the UCI engine's executable")
+    rel.add_argument("--nodes", type=int, default=100_000)
+    rel.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 2))
+    rel.add_argument("--cap", type=int, default=3000, help="scores kept within +-this; a mate scores it")
     comp = commands.add_parser("compare", help="two scored samples of the same positions")
     comp.add_argument("first")
     comp.add_argument("second")
@@ -586,6 +740,17 @@ def main():
             start = time.time()
             count = apply_file(source, target, curve)
             console.print(f"{os.path.basename(source)}: {count:,} records, {time.time() - start:.0f}s")
+    elif args.command == "relabel":
+        with open(args.map) as file:
+            curve = json.load(file)
+        sources = [path for path in data_files([args.source]) if path.endswith(".bin")]
+        if any(os.path.realpath(os.path.dirname(path)) == os.path.realpath(args.target) for path in sources):
+            parser.error("the target directory holds the sources: write elsewhere")
+        console.print(f"{len(sources)} files, {args.nodes:,} nodes by {args.workers} engines")
+        with multiprocessing.Pool(args.workers, _start_engine, (args.engine, args.nodes)) as pool:
+            totals = relabel(sources, args.target, lambda items: pool.imap_unordered(_search_indexed, items, chunksize=8),
+                             curve, args.cap, args.nodes, console)
+        console.print(f"done: {totals['written']:,} records written, {totals['left_out']:,} left out")
     else:
         compare(args.first, args.second, console)
 

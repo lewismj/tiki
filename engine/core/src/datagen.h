@@ -33,9 +33,16 @@
  * Games end on mate, stalemate, the draw rules (fifty moves,
  * insufficient material, repetition), a mate score, a score of +/-DATAGEN_WIN_SCORE for
  * DATAGEN_WIN_PLIES plies in a row (adjudicated win), or max_plies (adjudicated draw).
+ *
+ * With Syzygy tables loaded (syzygy_init), a game also ends at its first position in the tables,
+ * with the tables' result (a win the fifty-move rule turns into a draw is a draw). That position is
+ * recorded, unless in check, scored 0 for a draw and +/-DATAGEN_TB_WIN_SCORE for a win or loss, and
+ * not searched: the net's eval can misjudge such endings badly (a drawn fortress scored as a win),
+ * and the search's score with it.
  */
 
 #define DATAGEN_WIN_SCORE 2000
+#define DATAGEN_TB_WIN_SCORE 1000   /* A tablebase win's recorded score (cp, side to move). */
 #define DATAGEN_WIN_PLIES 4
 #define DATAGEN_HASH_MB 16
 #define DATAGEN_BINARY_MAGIC "TIKIBIN1"

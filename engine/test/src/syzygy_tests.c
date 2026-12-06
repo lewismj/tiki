@@ -1,10 +1,12 @@
 #include <stdlib.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "unity.h"
 #include "syzygy_tests.h"
 
 #include "../../core/src/board.h"
+#include "../../core/src/datagen.h"
 #include "../../core/src/limits.h"
 #include "../../core/src/move_encoding.h"
 #include "../../core/src/move_generator.h"
@@ -209,5 +211,57 @@ void test_syzygy_search_scores_tablebase_wins() {
     setup("8/8/8/8/3k4/8/8/K2Q1r2 b - - 0 1", &board, &search_state);
     reset_time_control(&limits);
     TEST_ASSERT_EQUAL_INT(TB_WIN_SCORE - 1, negamax(-INF, INF, 2, &board, &search_state, &limits));
+    syzygy_init("");
+}
+
+/* One datagen game from 'fen' (a one-line book, no random moves) in text format, NUL terminated. */
+static char* datagen_from(const char* fen, uint64_t* written) {
+    const char* path = "datagen_syzygy_test.epd";
+    FILE* book_file = fopen(path, "wb");
+    TEST_ASSERT_NOT_NULL(book_file);
+    fputs(fen, book_file);
+    fclose(book_file);
+    datagen_book_t book;
+    TEST_ASSERT_TRUE(datagen_open_book(path, &book));
+    const datagen_options_t options = { .games = 1, .depth = 4, .random_plies = 0, .max_plies = 80, .seed = 1,
+                                        .format = datagen_text, .book = &book };
+    FILE* out = tmpfile();
+    TEST_ASSERT_NOT_NULL(out);
+    *written = datagen(out, &options, NULL);
+    const long size = ftell(out);
+    char* text = calloc((size_t) size + 1, 1);
+    rewind(out);
+    TEST_ASSERT_EQUAL_size_t((size_t) size, fread(text, 1, (size_t) size, out));
+    fclose(out);
+    datagen_close_book(&book);
+    remove(path);
+    return text;
+}
+
+void test_syzygy_datagen_ends_in_the_tables() {
+    if (!load_tables()) TEST_IGNORE_MESSAGE("TIKI_SYZYGY_PATH not set");
+    /* A wrong-bishop fortress the net scores as a clear win: a draw, recorded at 0 (white's view). */
+    uint64_t written;
+    char* text = datagen_from("8/8/8/4b2p/8/6Pk/8/6K1 b - - 18 128", &written);
+    TEST_ASSERT_EQUAL_UINT64(1, written);
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(text, "| 0 | 0.5"), text);
+    free(text);
+
+    /* KRvK, a win whichever side is to move: +DATAGEN_TB_WIN_SCORE for white, result 1.0. */
+    char expected[64];
+    snprintf(expected, sizeof(expected), "| %d | 1.0", DATAGEN_TB_WIN_SCORE);
+    text = datagen_from("8/8/8/4k3/8/8/8/R3K3 w - - 0 1", &written);
+    TEST_ASSERT_EQUAL_UINT64(1, written);
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(text, expected), text);
+    free(text);
+    text = datagen_from("8/8/8/4k3/8/8/8/R3K3 b - - 0 1", &written);
+    TEST_ASSERT_EQUAL_UINT64(1, written);
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(text, expected), text);
+    free(text);
+
+    /* In check: the game ends with the result, nothing recorded. */
+    text = datagen_from("4k3/8/8/8/8/8/8/R3K2r w - - 0 1", &written);
+    TEST_ASSERT_EQUAL_UINT64(0, written);
+    free(text);
     syzygy_init("");
 }

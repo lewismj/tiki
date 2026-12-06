@@ -175,6 +175,97 @@ class SampleTests(unittest.TestCase):
             self.assertEqual(fens[row["index"]].split()[:2], row["fen"].split()[:2])
 
 
+class RelabelTests(unittest.TestCase):
+    """relabel with a stand-in for the engines: a position's score is 7 x its index - 500, index 5 is a
+    mate in 3 for the side to move, index 6 a mate against it, and the engine dies on index 9."""
+    CURVE = {"max_label": 2000, "table": [round(1.25 * v, 3) for v in range(-2000, 2001)]}
+
+    @staticmethod
+    def fake(index):
+        if index == 5:
+            return index, None, 3, None
+        if index == 6:
+            return index, None, -2, None
+        if index == 9:
+            return index, None, None, "the engine stopped"
+        return index, 7 * index - 500, None, None
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.records = binary.encode([f"{fen} | 0 | 0.5" for fen in random_fens(400, 5)])
+        self.source = os.path.join(self.tmp.name, "data", "a.bin")
+        os.makedirs(os.path.dirname(self.source))
+        write_records(self.source, self.records)
+        self.target = os.path.join(self.tmp.name, "out")
+        self.searched = []
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def search_all(self, items, stop_after=None):
+        for index, fen in items:
+            if stop_after is not None and len(self.searched) >= stop_after:
+                raise KeyboardInterrupt
+            self.searched.append(index)
+            self.assertEqual(label_map.fen_of(self.records[index]), fen)
+            yield self.fake(index)
+
+    def run_relabel(self, stop_after=None):
+        return label_map.relabel([self.source], self.target, lambda items: self.search_all(items, stop_after),
+                                 self.CURVE, 3000, 100000, _quiet())
+
+    def expected(self):
+        keep = [i for i in range(len(self.records)) if i != 9]
+        out = self.records[keep].copy()
+        out["score"] = [label_map.final_score(*self.fake(i)[1:3], self.CURVE, 3000) for i in keep]
+        return out
+
+    def output(self):
+        return np.fromfile(os.path.join(self.target, "a.bin"), dtype=binary.RECORD, offset=len(binary.MAGIC))
+
+    def test_scores_through_the_map_and_only_scores_change(self):
+        totals = self.run_relabel()
+        self.assertEqual({"written": len(self.records) - 1, "left_out": 1}, totals)
+        out = self.output()
+        np.testing.assert_array_equal(self.expected(), out)
+        self.assertEqual(int(np.rint(1.25 * (7 * 10 - 500))), out["score"][9])     # Index 10, after the gap.
+        self.assertEqual((3000, -3000), (out["score"][5], out["score"][6]))
+        self.assertEqual(2866, out["score"][-1])                       # 7 x 399 - 500 = 2293, x 1.25 (past max_label)
+        self.assertEqual(3000, label_map.final_score(2500, None, self.CURVE, 3000))       # 3125, capped
+
+    def test_a_stopped_run_resumes_where_it_was(self):
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_relabel(stop_after=150)
+        self.assertFalse(os.path.exists(os.path.join(self.target, "a.bin")))
+        # A crash part-way through a line: the cut line is dropped and that position scored again.
+        scores = os.path.join(self.target, "a.bin.scores")
+        with open(scores, "ab") as file:
+            file.write(b"[150, 5")
+        self.searched = []
+        self.run_relabel()
+        self.assertEqual(list(range(150, len(self.records))), sorted(self.searched))
+        np.testing.assert_array_equal(self.expected(), self.output())
+        # Finished: skipped from now on.
+        self.searched = []
+        self.assertEqual({"written": 0, "left_out": 0}, self.run_relabel())
+        self.assertEqual([], self.searched)
+
+    def test_records_added_after_scoring_started_are_left_out(self):
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_relabel(stop_after=10)
+        with open(self.source, "ab") as file:                                   # datagen carries on writing
+            file.write(self.records[:3].tobytes() + b"\x01\x02")
+        self.run_relabel()
+        np.testing.assert_array_equal(self.expected(), self.output())
+
+    def test_final_score(self):
+        self.assertEqual(0, label_map.final_score(0, None, self.CURVE, 3000))
+        self.assertEqual(125, label_map.final_score(100, None, self.CURVE, 3000))
+        self.assertEqual(-3000, label_map.final_score(-20000, None, self.CURVE, 3000))   # a tablebase loss
+        self.assertEqual(3000, label_map.final_score(None, 1, self.CURVE, 3000))
+        self.assertIsNone(label_map.final_score(None, None, self.CURVE, 3000))
+
+
 def _quiet():
     from rich.console import Console
     return Console(quiet=True)

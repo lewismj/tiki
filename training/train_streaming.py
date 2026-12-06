@@ -13,6 +13,9 @@ An epoch is a pass over all the data, or with --epoch-positions N, every N posit
 large to pass over often). Each epoch is followed by validation, a checkpoint and an exported net,
 as in train.py, and the learning rate drops every --lr-drop epochs (or with --lr-schedule cosine, falls
 smoothly to --lr-min). Checkpoints are the same as train.py's, so either can --resume the other's.
+
+--share FILE FRACTION draws that fraction of the training positions from FILE (a .bin, in addition
+to --data), however small it is, e.g. targeted positions at 5% of the mix: --share mg.bin 0.05.
 """
 
 import argparse
@@ -38,6 +41,8 @@ DEFAULT_REFERENCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "re
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data", nargs="+", required=True, help="training data files (.bin or .txt) or directories")
+    parser.add_argument("--share", nargs=2, action="append", default=[], metavar=("FILE", "FRACTION"),
+                        help="a .bin file that provides FRACTION of the training positions (repeatable)")
     parser.add_argument("--out", default="nets", help="directory for checkpoints and exported networks")
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--epoch-positions", type=int, default=0,
@@ -86,11 +91,26 @@ def main():
     if not files:
         parser.error("no .bin or .txt files in --data")
     paths = binary_files(files, args.workers, log)
-    data = StreamData(paths, args.validation, args.seed)
+    shares = {}
+    for path, fraction in args.share:
+        if not path.endswith(".bin") or not os.path.isfile(path):
+            parser.error(f"--share: no .bin file '{path}'")
+        if os.path.abspath(path) in {os.path.abspath(p) for p in paths} or path in shares:
+            parser.error(f"--share: '{path}' is also in --data or given twice")
+        try:
+            shares[path] = float(fraction)
+        except ValueError:
+            parser.error(f"--share: can't read '{fraction}'")
+    try:
+        data = StreamData(paths + list(shares), args.validation, args.seed, shares=shares)
+    except ValueError as error:
+        parser.error(str(error))
     if data.training_count == 0:
         parser.error("no training positions in --data")
-    summary = (f"{len(paths)} file(s): {data.training_count:,} training positions, "
+    summary = (f"{len(data.paths)} file(s): {data.training_count:,} training positions, "
                f"{data.validation_count:,} validation (whole games)")
+    for path, share in shares.items():
+        summary += f"; {path} = {share:.1%} of training positions"
     console.print(summary)
     log(summary)
 

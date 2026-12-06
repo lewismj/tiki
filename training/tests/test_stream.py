@@ -94,6 +94,31 @@ class StreamTest(unittest.TestCase):
         np.testing.assert_array_equal(np.sort(training), np.sort(ids(second_pass)))
         self.assertFalse(np.array_equal(ids(first_pass), ids(second_pass)))
 
+    def test_share_draws_its_fraction_and_keeps_validation_out(self):
+        # data-2 has 333 records, about 1% of the data by size; given 20% of the mix.
+        small = self.paths[2]
+        data = StreamData(self.paths, 0.05, seed=1, block=100, chunk=1000, shares={small: 0.2})
+        rest = data.training_count - sum(end - start for file, start, end in data.training if file == 2)
+        self.assertEqual(round(rest / 0.8), data.pass_count)
+        stream = TrainingStream(data, batch_size=256, device="cpu", buffer=3000, rng=np.random.default_rng(1))
+        batches = stream.record_batches()
+        drawn = ids([next(batches) for _ in range(4 * stream.passes())])
+        share = np.mean(drawn // 20000 == 2)
+        self.assertAlmostEqual(0.2, share, delta=0.02)
+        # Every other file is still read once per pass.
+        others = drawn[drawn // 20000 != 2]
+        self.assertTrue(np.all(np.bincount(others - others.min()) [np.unique(others) - others.min()] == 4))
+        # The shared file's held-out records never appear in training.
+        held = np.concatenate([data.read(*r)["pieces"][:, 0] for r in data.validation if r[0] == 2]).astype(np.int64)
+        self.assertGreater(len(held), 0)
+        self.assertFalse(np.isin(held, drawn).any())
+
+    def test_bad_shares(self):
+        for shares in ({self.paths[2]: 0.0}, {self.paths[2]: 1.0}, {self.paths[1]: 0.6, self.paths[2]: 0.5},
+                       {"elsewhere.bin": 0.1}, {path: 0.3 for path in self.paths}):
+            with self.assertRaises(ValueError):
+                StreamData(self.paths, 0.05, seed=1, block=100, shares=shares)
+
     def test_epochs_continue_the_stream(self):
         data = StreamData(self.paths, 0.0, seed=1, chunk=1000)
         stream = TrainingStream(data, batch_size=500, device="cpu", buffer=2000, rng=np.random.default_rng(2))

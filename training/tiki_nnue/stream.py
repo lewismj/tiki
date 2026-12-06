@@ -10,6 +10,11 @@ gathers them into a buffer of about 'buffer' positions, shuffles the buffer and 
 batches. The next buffer is read by a background thread while the current one is trained on. So
 batches mix positions from many games, months and files, and the most held in memory is about two
 buffers.
+
+Files are drawn in proportion to their sizes, unless given a share: then that fraction of the
+training positions comes from the file, which is read as many times per pass as that needs (e.g. a
+small file of targeted positions at 5% of the mix). Its held-out blocks are held out as for any
+file, so repeating it never puts validation positions into training.
 """
 
 import os
@@ -28,7 +33,9 @@ CHUNK = 1 << 18     # Records read at once: 17 MB of consecutive positions.
 class StreamData:
     """The training and validation ranges of a set of binary data files."""
 
-    def __init__(self, paths, validation, seed, block=VALIDATION_BLOCK, chunk=CHUNK):
+    def __init__(self, paths, validation, seed, block=VALIDATION_BLOCK, chunk=CHUNK, shares=None):
+        """'shares' maps some of 'paths' to the fraction of training positions each provides (together
+        below 1, with at least one file left to the rest)."""
         self.paths = list(paths)
         self.counts = [binary.count(path) for path in self.paths]
         self.training, self.validation = [], []     # (file index, first record, end record)
@@ -38,6 +45,41 @@ class StreamData:
             self.validation.extend(_ranges(index, validating, chunk))
         self.training_count = sum(end - start for _, start, end in self.training)
         self.validation_count = sum(end - start for _, start, end in self.validation)
+        self.shares = dict(shares or {})
+        self.repeats = None     # Times each training range is read per pass, with shares.
+        self.pass_count = self.training_count
+        if self.shares:
+            self._weigh()
+
+    def _weigh(self):
+        unknown = set(self.shares) - set(self.paths)
+        if unknown:
+            raise ValueError(f"shares for files not in the data: {sorted(unknown)}")
+        if any(not 0 < share < 1 for share in self.shares.values()) or sum(self.shares.values()) >= 1:
+            raise ValueError("each share must be between 0 and 1, and together below 1")
+        per_file = np.zeros(len(self.paths))
+        for file, start, end in self.training:
+            per_file[file] += end - start
+        shared = np.array([path in self.shares for path in self.paths])
+        rest = per_file[~shared].sum()
+        if rest == 0 or (per_file[shared] == 0).any():
+            raise ValueError("shares need training positions in the shared files and in the others")
+        total = rest / (1 - sum(self.shares.values()))
+        file_repeats = np.ones(len(self.paths))
+        for index, path in enumerate(self.paths):
+            if path in self.shares:
+                file_repeats[index] = self.shares[path] * total / per_file[index]
+        self.repeats = np.array([file_repeats[file] for file, _, _ in self.training])
+        self.pass_count = int(round(total))
+
+    def pass_order(self, rng):
+        """Indices into 'training' for one pass, in a random order: each range once, or with shares,
+        a shared file's ranges each 'repeats' times on average (the whole number of times, and once
+        more with the chance of the fraction)."""
+        if self.repeats is None:
+            return rng.permutation(len(self.training))
+        times = np.floor(self.repeats).astype(np.int64) + (rng.random(len(self.repeats)) < self.repeats % 1)
+        return rng.permutation(np.repeat(np.arange(len(self.training)), times))
 
     @staticmethod
     def _split(path, count, fraction, seed, block):
@@ -108,19 +150,20 @@ def _background(generator, depth=1):
 
 class TrainingStream:
     """Endless shuffled training batches (data.batch_tensors tuples), pass after pass over the data.
-    Each pass yields ceil(training_count / batch_size) batches, the last one possibly short."""
+    Each pass yields about ceil(pass_count / batch_size) batches (exactly, without shares), the last
+    one possibly short."""
 
     def __init__(self, data, batch_size, device, buffer, rng):
         self.data, self.batch_size, self.device, self.rng = data, batch_size, device, rng
         self.buffer = max(buffer, batch_size)
 
     def passes(self):
-        return -(-self.data.training_count // self.batch_size)
+        return -(-self.data.pass_count // self.batch_size)
 
     def _buffers(self):
         """Shuffled buffers of records, one pass after another, then None at the end of each pass."""
         while True:
-            order = self.rng.permutation(len(self.data.training))
+            order = self.data.pass_order(self.rng)
             parts, size = [], 0
             for i in order:
                 parts.append(self.data.read(*self.data.training[i]))
