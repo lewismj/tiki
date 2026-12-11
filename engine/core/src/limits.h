@@ -23,12 +23,16 @@
  *   - soft = base * TM_SOFT_PERCENT / 100, checked between depths: no new depth once the time used
  *     passes soft * scale, where the scale (search.c, tm_scale) is larger when the best move just
  *     changed or got few of the root's nodes, and smaller when it has been stable and took most.
+ *     With 'movestogo' the base is an equal share of the time control, and what a move leaves unused
+ *     only carries over to the next one, so the soft limit is TM_MTG_SOFT_PERCENT of it instead (the
+ *     sudden-death TM_SOFT_PERCENT left about half of every time control unspent).
  *   - hard = base * TM_HARD_PERCENT / 100, never more than half of what's left, stops the search
  *     wherever it is.
  */
 #define TM_MOVES_LEFT 20
 #define TM_INCREMENT_PERCENT 75
 #define TM_SOFT_PERCENT 60
+#define TM_MTG_SOFT_PERCENT 90
 #define TM_HARD_PERCENT 250
 #define TM_SCALE_MIN_DEPTH 5     /* The soft limit is scaled from this depth (the first are near instant).    */
 #define TM_STABILITY_MAX 4       /* Depths of an unchanged best move counted towards the scale.               */

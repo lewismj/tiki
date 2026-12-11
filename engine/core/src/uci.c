@@ -332,7 +332,7 @@ void parse_go_limits(const char* command, const board_t* board, limits_t* limits
              * run out. */
             const int64_t cap = available / 2;
             int64_t h = base * TM_HARD_PERCENT / 100;
-            int64_t s = base * TM_SOFT_PERCENT / 100;
+            int64_t s = base * (moves_to_go_given ? TM_MTG_SOFT_PERCENT : TM_SOFT_PERCENT) / 100;
             if (h > cap) h = cap;
             if (s > h) s = h;
             hard = (int) h;
