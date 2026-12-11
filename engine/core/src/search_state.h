@@ -48,8 +48,8 @@ typedef struct {
      * again at full depth of those that beat alpha: [1] ending at or below alpha (the re-search
      * didn't hold), [2] above it (needed). */
     uint64_t lmr_cost[4][3];
-    /* Main search nodes by where they are against the iteration's depth, at entry (before the node's
-     * own check extension): [ply + depth - root depth + 10], the extensions less the reductions on
+    /* Main search nodes by where they are against the iteration's depth, at entry: [ply + depth -
+     * root depth + 10], the extensions less the reductions on
      * the path (0 for none, clamped to -10 .. +21); and by ply in quarters of the root depth (0 ..
      * 11, [12] 3x or more), so [8] onwards is at or beyond ply 2 * root depth. */
     uint64_t ext_net[32];

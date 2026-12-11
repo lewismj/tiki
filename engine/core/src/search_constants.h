@@ -134,7 +134,6 @@ void init_lmr_table();
 #define CORR_ERROR_MAX 256       /* An update's error (score - corrected eval) within +-this (cp)...         */
 #define CORR_DEPTH_MAX 8         /* ...weighted by min(depth, this)...                                       */
 #define CORR_RATE 32             /* ...the correction moving by 2 * error * weight / this per update.        */
-#define FIFTY_MOVE_EVAL_SCALE 234 /* The corrected eval times (this - fifty-move count) / this (fifty_move_scaled). */
 #define IIR_MIN_DEPTH 4          /* Internal iterative reduction (no TT move) from this depth.               */
 #define ASPIRATION_WINDOW 25     /* Initial half-width of the root window around the previous score...       */
 #define ASPIRATION_MAX_DELTA 1000 /* ...doubled on each fail, full window once it's wider than this.         */

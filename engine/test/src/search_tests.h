@@ -57,8 +57,6 @@ void test_fifty_move_rule_and_mate();
 void test_quiescence_in_check();
 void test_quiescence_futility();
 void test_quiescence_stand_pat();
-void test_fifty_move_scaled();
-void test_quiescence_stand_pat_scaled_by_fifty_move_count();
 void test_mate_distance_scores();
 void test_pv_is_legal();
 void test_pv_followed_only_on_pv_path();

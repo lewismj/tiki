@@ -1171,33 +1171,6 @@ void test_quiescence_stand_pat() {
                           quiescence(beta - 1, beta, &board, &search_state, &limits));
 }
 
-void test_fifty_move_scaled() {
-    TEST_ASSERT_EQUAL_INT(300, fifty_move_scaled(300, 0));
-    TEST_ASSERT_EQUAL_INT(300 * (FIFTY_MOVE_EVAL_SCALE - 100) / FIFTY_MOVE_EVAL_SCALE, fifty_move_scaled(300, 100));
-    TEST_ASSERT_EQUAL_INT(-fifty_move_scaled(300, 100), fifty_move_scaled(-300, 100));  /* Towards 0 on both sides. */
-    TEST_ASSERT_TRUE(fifty_move_scaled(300, 100) < fifty_move_scaled(300, 50));
-    TEST_ASSERT_EQUAL_INT(0, fifty_move_scaled(0, 60));
-    TEST_ASSERT_EQUAL_INT(300, fifty_move_scaled(300, -1));                           /* A negative count as 0. */
-}
-
-void test_quiescence_stand_pat_scaled_by_fifty_move_count() {
-    board_t board;
-    search_state_t search_state;
-    limits_t limits;
-
-    /* As test_quiescence_stand_pat, 80 quiet plies on: the stand pat is the eval scaled towards a draw, while
-     * the TT keeps the network's own eval. */
-    setup_position("4k3/8/8/8/8/8/4P3/4K3 w - - 80 60", &board, &search_state, &limits, 1);
-    TEST_ASSERT_EQUAL_INT(80, board.fifty_move);
-    const int eval = evaluation(&board, &search_state.nnue);
-    TEST_ASSERT_TRUE(eval > 50);
-    TEST_ASSERT_EQUAL_INT(fifty_move_scaled(eval, 80), quiescence(-INF, INF, &board, &search_state, &limits));
-    TEST_ASSERT_TRUE(fifty_move_scaled(eval, 80) < eval);
-    tt_info_t tt;
-    TEST_ASSERT_TRUE(tt_read(board.hash, 0, &tt));
-    TEST_ASSERT_EQUAL_INT(eval, tt.eval);
-}
-
 void test_quiescence_futility() {
     board_t board;
     search_state_t search_state;

@@ -60,11 +60,6 @@ double tm_scale(int stability, uint64_t best_move_nodes, uint64_t root_nodes);
  * says the true score is on that side of the eval, otherwise the eval. Mate scores are ignored. */
 int adjusted_eval(int eval, const tt_info_t* tt);
 
-/* The corrected eval scaled towards a draw as the fifty-move count grows: eval * (FIFTY_MOVE_EVAL_SCALE -
- * fifty_move) / FIFTY_MOVE_EVAL_SCALE, so a position where nothing irreversible happens loses its edge. The
- * TT keeps the unscaled network eval (the hash doesn't hold the count). */
-int fifty_move_scaled(int eval, int fifty_move);
-
 /* Prints 'bestmove', 'bestmove 0000' for no move. */
 void print_bestmove(move_t mv);
 

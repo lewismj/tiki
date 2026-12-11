@@ -164,8 +164,6 @@ int main(int argc, char* argv[]) {
     RUN_TEST(test_pv_is_legal);
     RUN_TEST(test_mate_distance_scores);
     RUN_TEST(test_quiescence_stand_pat);
-    RUN_TEST(test_fifty_move_scaled);
-    RUN_TEST(test_quiescence_stand_pat_scaled_by_fifty_move_count);
     RUN_TEST(test_quiescence_futility);
     RUN_TEST(test_quiescence_in_check);
     RUN_TEST(test_fifty_move_rule_and_mate);
