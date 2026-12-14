@@ -13,7 +13,7 @@ HalfKAv2_hm (22528) -> 768 per side -> pairwise -> concat (768) -> 16 -> [CReLU,
                                                    \__ one of 32 layer stacks: piece count x queens __/
 ```
 
-`models/tiki-2026-12-06.nnue` and `tiki-2026-11-29.nnue` are version 9. The networks up to `tiki-2026-11-21.nnue` are version 6 (512 per
+`models/tiki-2026-12-14.nnue`, `tiki-2026-12-06.nnue` and `tiki-2026-11-29.nnue` are version 9. The networks up to `tiki-2026-11-21.nnue` are version 6 (512 per
 side, one hidden layer: 512 -> 16 -> CReLU -> 1) or older and need an engine from before version 9; versions 7 and 8 were the same layer
 stack as 9 with PawnPairs features, 512 wide (not released). Builds that embed a network pass over every other
 version (CMake reads each file's version).
@@ -289,7 +289,14 @@ tests check that both compute the same features and the same integer evaluation.
 
 ## The current network
 
-`models/tiki-2026-12-06.nnue` (format version 9) is `tiki-2026-11-29.nnue` (below; epoch 150, before its neurons
+`models/tiki-2026-12-14.nnue` (format version 9) is the same fine-tune as `tiki-2026-12-06.nnue` (below), with the
+same settings and shares, from more self-play positions: 11.7M from `tiki datagen` (49 files) where 12-06 had
+6.59M, scored and split the same way. Epoch 10, reordered by `training/permute_net.py` (nonzero groups 36% to
+28%). On the 6,000-position Stockfish reference its scores are about the same as 12-06's. In an SPRT [0, 5] at
+8+0.08 it beat `tiki-2026-12-06.nnue` by **+14.2 ± 6.9 Elo** (3,202 games, both sides the same engine, both
+networks reordered). It hasn't played gauntlets yet; the [README](../README.md#strength)'s are 11-29's.
+
+`tiki-2026-12-06.nnue` (format version 9) is `tiki-2026-11-29.nnue` (below; epoch 150, before its neurons
 were reordered) fine-tuned with tiki's own self-play positions mixed in:
 
 - 6.46M positions from `tiki datagen` games (depth 12, UHO openings), scored by Stockfish 19 at 100k nodes and
@@ -303,7 +310,7 @@ the network, reordered by `training/permute_net.py` (nonzero groups 36% to 28%, 
 games scored by Stockfish at 1M nodes, the ratio of Stockfish's score to the network's falls from 1.28 to 1.13
 (1.46 to 1.18 in openings and middlegames), with no measurable change in how well it orders positions. In an SPRT
 [0, 5] at 8+0.08 it beat the same fine-tune without the datagen positions by **+11.0 ± 6.0 Elo** (4,516 games,
-both sides the same engine, neither network reordered). It hasn't played gauntlets yet; the [README](../README.md#strength)'s are 11-29's.
+both sides the same engine, neither network reordered). 
 
 `tiki-2026-11-29.nnue` (format version 9): 16.98B positions from three sources:
 
