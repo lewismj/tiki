@@ -43,18 +43,19 @@ int main(int argc, char* argv[]) {
     }
 
     /* 'tiki datagen <file> [games] [depth] [seed] [--book <file>] [--random <plies>] [--max-open <cp>]
-     * [--progress <games>] [--syzygy <dirs>]', NNUE training data (see training/README.md): the trainer's
+     * [--max-nodes <nodes>] [--progress <games>] [--syzygy <dirs>]', NNUE training data (see training/README.md): the trainer's
      * binary format for a .bin file, text otherwise. Random plies default to 8, or 2 with a book. With
      * --syzygy (directories as SyzygyPath) games end in the tables (core/src/datagen.h). */
     if (argc >= 3 && strcmp(argv[1], "datagen") == 0) {
         datagen_settings_t settings = { .games = 100, .depth = 8, .seed = 1, .book = NULL, .random_plies = -1,
-                                        .max_open_score = 400, .progress_games = 100 };
+                                        .max_open_score = 400, .max_nodes = 10000000, .progress_games = 100 };
         int positional = 0;
         for (int i = 3; i < argc; i++) {
             const bool has_value = i + 1 < argc;
             if (strcmp(argv[i], "--book") == 0 && has_value) settings.book = argv[++i];
             else if (strcmp(argv[i], "--random") == 0 && has_value) settings.random_plies = atoi(argv[++i]);
             else if (strcmp(argv[i], "--max-open") == 0 && has_value) settings.max_open_score = atoi(argv[++i]);
+            else if (strcmp(argv[i], "--max-nodes") == 0 && has_value) settings.max_nodes = strtoull(argv[++i], NULL, 10);
             else if (strcmp(argv[i], "--progress") == 0 && has_value) settings.progress_games = atoi(argv[++i]);
             else if (strcmp(argv[i], "--syzygy") == 0 && has_value) settings.syzygy = argv[++i];
             else if (strncmp(argv[i], "--", 2) == 0) {

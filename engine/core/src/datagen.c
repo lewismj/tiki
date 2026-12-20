@@ -139,16 +139,15 @@ static void save_position(const board_t* board, datagen_format_t format, int ply
     position->score = board->side == white ? score : -score;
 }
 
-/* Plays one game, returns positions written (0 if the random opening ended the game, or the game
- * was discarded: then 'discarded' is set). */
+/* Plays one game, returns positions written (0 if the random opening ended the game, or the game was
+ * discarded or abandoned: then it's counted in 'stats'). */
 static uint64_t play_game(FILE* out, const datagen_options_t* options, uint32_t* rng, uint32_t* book_rng,
                           board_t* board, search_state_t* search_state, datagen_position_t* positions,
-                          bool* discarded) {
+                          datagen_stats_t* stats) {
     static char command[DATAGEN_MAX_PLIES * 6 + DATAGEN_BOOK_LINE + 32];
     move_t moves[MOVE_BUFFER_SIZE];
     limits_t limits;
 
-    *discarded = false;
     tt_clear();
     init_search_state(search_state);
     start_command(command, sizeof(command), options->book, book_rng);
@@ -192,13 +191,18 @@ static uint64_t play_game(FILE* out, const datagen_options_t* options, uint32_t*
         tt_new_search();
         reset_time_control(&limits);
         limits.depth = options->depth;
+        limits.nodes = options->max_nodes;
         limits.quiet = true;
         move_t mv = find_best_move(board, search_state, &limits);
+        if (options->max_nodes && search_state->nodes >= options->max_nodes) {
+            stats->abandoned++;
+            return 0;
+        }
         const int score = board->side == white ? search_state->score : -search_state->score;
 
         if (ply == options->random_plies && options->max_open_score > 0 &&
             (score > options->max_open_score || score < -options->max_open_score)) {
-            *discarded = true;
+            stats->discarded++;
             return 0;
         }
 
@@ -252,17 +256,15 @@ uint64_t datagen(FILE* out, const datagen_options_t* options, datagen_stats_t* s
     datagen_stats_t done = {0};
     const uint64_t start = clock_time_ms();
     for (int game = 0; game < options->games; game++) {
-        bool discarded;
-        done.positions += play_game(out, options, &rng, &book_rng, &board, &search_state, positions, &discarded);
-        done.discarded += discarded;
+        done.positions += play_game(out, options, &rng, &book_rng, &board, &search_state, positions, &done);
         done.games++;
         fflush(out);
         if (options->progress != NULL && options->progress_games > 0 &&
             (done.games % (uint64_t) options->progress_games == 0 || game + 1 == options->games)) {
             const uint64_t ms = clock_time_ms() - start;
-            fprintf(options->progress, "games %llu/%d (%llu discarded), positions %llu, %llu positions/s\n",
+            fprintf(options->progress, "games %llu/%d (%llu discarded, %llu abandoned), positions %llu, %llu positions/s\n",
                     (unsigned long long) done.games, options->games, (unsigned long long) done.discarded,
-                    (unsigned long long) done.positions,
+                    (unsigned long long) done.abandoned, (unsigned long long) done.positions,
                     (unsigned long long) (ms ? done.positions * 1000 / ms : 0));
             fflush(options->progress);
         }

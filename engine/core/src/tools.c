@@ -53,6 +53,7 @@ int64_t datagen_to_file(const char* path, const datagen_settings_t* settings) {
             .random_plies = settings->random_plies,
             .max_plies = 400,
             .max_open_score = settings->max_open_score,
+            .max_nodes = settings->max_nodes,
             .seed = settings->seed,
             .format = binary ? datagen_binary : datagen_text,
             .book = settings->book != NULL ? &book : NULL,

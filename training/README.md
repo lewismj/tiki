@@ -124,7 +124,8 @@ The arguments are file, games (default 100), depth (8) and seed (1), then any of
 | `--book <file>` | none | start each game from a random position of this book, a FEN per line (an EPD such as `tools/books/uho/UHO_Lichess_4852_v1.epd`; text from a `;` on is ignored). Without it, games start from the start position |
 | `--random <plies>` | 8, or 2 with a book | random legal moves at the start, after the book position |
 | `--max-open <cp>` | 400 | discard a game whose first search, after the random moves, scores beyond +-this; 0 keeps every game |
-| `--progress <games>` | 100 | a progress line every this many games (games, discarded, positions, positions per second); 0 for none |
+| `--max-nodes <nodes>` | 10000000 | abandon a game, writing none of its positions, when one search reaches this many nodes: the depth is fixed, and a blocked ending can otherwise keep a search going for hours; 0 for no limit |
+| `--progress <games>` | 100 | a progress line every this many games (games, discarded, abandoned, positions, positions per second); 0 for none |
 
 datagen runs on one thread: run several processes with different seeds and the same or different files.
 

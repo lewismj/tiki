@@ -13,7 +13,7 @@ HalfKAv2_hm (22528) -> 768 per side -> pairwise -> concat (768) -> 16 -> [CReLU,
                                                    \__ one of 32 layer stacks: piece count x queens __/
 ```
 
-`models/tiki-2026-12-14.nnue`, `tiki-2026-12-06.nnue` and `tiki-2026-11-29.nnue` are version 9. The networks up to `tiki-2026-11-21.nnue` are version 6 (512 per
+`models/tiki-2026-12-20.nnue`, `tiki-2026-12-14.nnue`, `tiki-2026-12-06.nnue` and `tiki-2026-11-29.nnue` are version 9. The networks up to `tiki-2026-11-21.nnue` are version 6 (512 per
 side, one hidden layer: 512 -> 16 -> CReLU -> 1) or older and need an engine from before version 9; versions 7 and 8 were the same layer
 stack as 9 with PawnPairs features, 512 wide (not released). Builds that embed a network pass over every other
 version (CMake reads each file's version).
@@ -289,12 +289,31 @@ tests check that both compute the same features and the same integer evaluation.
 
 ## The current network
 
-`models/tiki-2026-12-14.nnue` (format version 9) is the same fine-tune as `tiki-2026-12-06.nnue` (below), with the
+`models/tiki-2026-12-20.nnue` (format version 9) is `tiki-2026-11-29.nnue` (below; epoch 150, before its neurons
+were reordered) fine-tuned on tiki's own self-play positions **only**, without the Lichess and Fishtest data:
+
+- 20.26M positions from `tiki datagen` games (110 files; depth 12, UHO openings), scored by Stockfish 19 at 100k
+  nodes and mapped onto 1M nodes, with exact scores for the positions the tablebases hold, split by whole game
+  (`training/split_datagen.py`) into 13.45M general and 6.40M middlegame positions (drawn in those proportions)
+  and 410k held out; the trainer holds out a further 2% of games for its validation loss.
+- 3 epochs of 20M positions (about 3 passes), learning rate 1e-4 falling to 1e-6 (cosine), `--wdl 0`, loss
+  power 2. The validation loss was still falling at epoch 3 (0.002849, 0.002823, 0.002818); epoch 3 is the
+  network, reordered by `training/permute_net.py` (nonzero groups 36% to 28%).
+
+On the 6,000-position Stockfish reference it orders positions as well as 12-14 in every band (within 0.01), so
+the Lichess and Fishtest positions it no longer trains on aren't forgotten, and its scores near equality are
+closer to Stockfish's (in the 0-50 band, 1.19 times Stockfish's against 1.74 for 12-14). In an SPRT [0, 5] at
+8+0.08 (UHO openings) it beat `tiki-2026-12-14.nnue` by **+31.1 ± 10.3 Elo** (1,402 games, both sides the same
+engine, both networks reordered). The self-play positions all start from UHO openings, so the release check
+against v0.0.9 uses balanced openings (8moves_v3) at 40/20. It hasn't played gauntlets yet; the
+[README](../README.md#strength)'s are 11-29's.
+
+`tiki-2026-12-14.nnue` (format version 9) is the same fine-tune as `tiki-2026-12-06.nnue` (below), with the
 same settings and shares, from more self-play positions: 11.7M from `tiki datagen` (49 files) where 12-06 had
 6.59M, scored and split the same way. Epoch 10, reordered by `training/permute_net.py` (nonzero groups 36% to
 28%). On the 6,000-position Stockfish reference its scores are about the same as 12-06's. In an SPRT [0, 5] at
 8+0.08 it beat `tiki-2026-12-06.nnue` by **+14.2 ± 6.9 Elo** (3,202 games, both sides the same engine, both
-networks reordered). It hasn't played gauntlets yet; the [README](../README.md#strength)'s are 11-29's.
+networks reordered).
 
 `tiki-2026-12-06.nnue` (format version 9) is `tiki-2026-11-29.nnue` (below; epoch 150, before its neurons
 were reordered) fine-tuned with tiki's own self-play positions mixed in:

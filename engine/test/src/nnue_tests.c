@@ -1186,6 +1186,32 @@ void test_datagen_discards_lopsided_openings() {
     remove(path);
 }
 
+void test_datagen_abandons_at_the_node_limit() {
+    datagen_options_t options = short_games(42, datagen_text);
+    uint64_t written;
+    char* unlimited = run_datagen_options(&options, &written, NULL, NULL);
+    TEST_ASSERT_TRUE(written > 0);
+
+    /* A limit no search reaches changes nothing. */
+    datagen_stats_t stats;
+    options.max_nodes = 100000000;
+    char* text = run_datagen_options(&options, &written, NULL, &stats);
+    TEST_ASSERT_EQUAL_STRING(unlimited, text);
+    TEST_ASSERT_EQUAL_UINT64(0, stats.abandoned);
+    free(text);
+    free(unlimited);
+
+    /* One the first search reaches: every game is abandoned and nothing is written. */
+    options.max_nodes = 10;
+    text = run_datagen_options(&options, &written, NULL, &stats);
+    TEST_ASSERT_EQUAL_UINT64(0, written);
+    TEST_ASSERT_EQUAL_STRING("", text);
+    TEST_ASSERT_EQUAL_UINT64(2, stats.games);
+    TEST_ASSERT_EQUAL_UINT64(2, stats.abandoned);
+    TEST_ASSERT_EQUAL_UINT64(0, stats.discarded);
+    free(text);
+}
+
 void test_datagen_progress() {
     /* A progress line every 'progress_games' games, and after the last. */
     FILE* progress = tmpfile();

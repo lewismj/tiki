@@ -37,6 +37,7 @@ typedef struct {
     const char* book;       /* Opening positions, a FEN per line (EPD), NULL for the start position.   */
     int random_plies;       /* Random moves at the start, after the book position.                     */
     int max_open_score;     /* Discard a game whose first search scores beyond +-this (cp), 0 never.   */
+    uint64_t max_nodes;     /* Abandon a game when one search reaches this many nodes, 0 never.        */
     int progress_games;     /* A progress line on stdout every this many games, 0 for none.            */
     const char* syzygy;     /* Syzygy table directories (as SyzygyPath), NULL for none: games end in   */
                             /* the tables (core/src/datagen.h).                                         */

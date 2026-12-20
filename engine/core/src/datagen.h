@@ -34,6 +34,11 @@
  * insufficient material, repetition), a mate score, a score of +/-DATAGEN_WIN_SCORE for
  * DATAGEN_WIN_PLIES plies in a row (adjudicated win), or max_plies (adjudicated draw).
  *
+ * The depth is fixed, so nothing else bounds a search, and in some blocked endings (a fortress the
+ * net scores as a win) singular extensions can keep one going for hours. A game with a search that
+ * reaches max_nodes is abandoned: none of its positions are written. The opening's random moves are
+ * the only ones drawn from the seed, so the games after it are the same as without the limit.
+ *
  * With Syzygy tables loaded (syzygy_init), a game also ends at its first position in the tables,
  * with the tables' result (a win the fifty-move rule turns into a draw is a draw). That position is
  * recorded, unless in check, scored 0 for a draw and +/-DATAGEN_TB_WIN_SCORE for a win or loss, and
@@ -69,6 +74,7 @@ typedef struct {
     int random_plies;   /* Random legal moves at the start of a game, after the book position.    */
     int max_plies;      /* Longer games are adjudicated a draw.                                   */
     int max_open_score; /* Discard a game whose first search scores beyond +-this (cp), 0 never.  */
+    uint64_t max_nodes; /* Abandon a game when one search reaches this many nodes, 0 never.       */
     uint32_t seed;      /* Same seed, same games (single threaded).                               */
     datagen_format_t format;
     datagen_book_t* book;     /* Where games start, NULL for the start position.                  */
@@ -78,7 +84,8 @@ typedef struct {
 
 typedef struct {
     uint64_t games;
-    uint64_t discarded;
+    uint64_t discarded;     /* First search beyond max_open_score. */
+    uint64_t abandoned;     /* A search reached max_nodes.         */
     uint64_t positions;
 } datagen_stats_t;
 
