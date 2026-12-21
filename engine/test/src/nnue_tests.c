@@ -1201,15 +1201,108 @@ void test_datagen_abandons_at_the_node_limit() {
     free(text);
     free(unlimited);
 
-    /* One the first search reaches: every game is abandoned and nothing is written. */
+    /* One the first search reaches: every game is abandoned with no position before it. The hard file
+     * has the position of that search. */
     options.max_nodes = 10;
+    options.hard = tmpfile();
+    TEST_ASSERT_NOT_NULL(options.hard);
     text = run_datagen_options(&options, &written, NULL, &stats);
     TEST_ASSERT_EQUAL_UINT64(0, written);
     TEST_ASSERT_EQUAL_STRING("", text);
     TEST_ASSERT_EQUAL_UINT64(2, stats.games);
     TEST_ASSERT_EQUAL_UINT64(2, stats.abandoned);
     TEST_ASSERT_EQUAL_UINT64(0, stats.discarded);
+    char line[256];
+    int lines = 0;
+    rewind(options.hard);
+    while (fgets(line, sizeof(line), options.hard) != NULL) lines++;
+    TEST_ASSERT_EQUAL_INT(2, lines);
+    fclose(options.hard);
     free(text);
+}
+
+void test_datagen_abandoned_game_keeps_its_positions() {
+    /* A seed and limit whose game is abandoned past DATAGEN_HARD_POSITIONS positions: which ones do
+     * depends on the network. */
+    datagen_options_t options = short_games(1, datagen_text);
+    options.games = 1;
+    uint64_t all = 0, written = 0;
+    char* unlimited = NULL;
+    char* text = NULL;
+    datagen_stats_t stats = {0};
+    bool found = false;
+    for (uint32_t seed = 1; seed <= 50 && !found; seed++) {
+        options.seed = seed;
+        options.max_nodes = 0;
+        options.hard = NULL;
+        free(unlimited);
+        unlimited = run_datagen_options(&options, &all, NULL, NULL);
+        for (options.max_nodes = 50; ; options.max_nodes += options.max_nodes / 10) {
+            options.hard = tmpfile();
+            TEST_ASSERT_NOT_NULL(options.hard);
+            text = run_datagen_options(&options, &written, NULL, &stats);
+            found = stats.abandoned == 1 && written > DATAGEN_HARD_POSITIONS;
+            if (found) break;
+            fclose(options.hard);
+            free(text);
+            if (stats.abandoned == 0) break;
+        }
+    }
+    TEST_ASSERT_TRUE(found);
+    TEST_ASSERT_TRUE(written < all);
+
+    /* The same positions and scores as the start of the unlimited game, as a draw. The hard file has
+     * the last of them, then the position of the search that reached the limit. */
+    char hard_line[256];
+    rewind(options.hard);
+    const char* a = unlimited;
+    const char* b = text;
+    for (uint64_t i = 0; i < written; i++) {
+        const char* a_end = strchr(a, '\n');
+        const char* b_end = strchr(b, '\n');
+        TEST_ASSERT_NOT_NULL(a_end);
+        TEST_ASSERT_NOT_NULL(b_end);
+        TEST_ASSERT_EQUAL_INT64(a_end - a, b_end - b);
+        TEST_ASSERT_EQUAL_MEMORY(a, b, (size_t) (a_end - a) - 3);
+        TEST_ASSERT_EQUAL_MEMORY("0.5", b_end - 3, 3);
+        if (i + DATAGEN_HARD_POSITIONS >= written) {
+            TEST_ASSERT_NOT_NULL(fgets(hard_line, sizeof(hard_line), options.hard));
+            TEST_ASSERT_EQUAL_MEMORY(b, hard_line, (size_t) (b_end - b));
+        }
+        a = a_end + 1;
+        b = b_end + 1;
+    }
+    TEST_ASSERT_EQUAL_STRING("", b);
+    TEST_ASSERT_NOT_NULL(fgets(hard_line, sizeof(hard_line), options.hard));
+    TEST_ASSERT_NOT_NULL(strstr(hard_line, " | 0.5"));
+    TEST_ASSERT_NULL(fgets(hard_line, sizeof(hard_line), options.hard));
+    fclose(options.hard);
+    free(text);
+    free(unlimited);
+}
+
+void test_datagen_hard_file() {
+    /* datagen_to_file gives the hard file its own header, and refuses one in the other format. */
+    const char* path = "datagen_test.bin";
+    const char* hard = "datagen_test_hard.bin";
+    remove(path);
+    remove(hard);
+    datagen_settings_t settings = file_settings(2, 3, 42);
+    settings.max_nodes = 10;
+    settings.hard = "datagen_test_hard.txt";
+    TEST_ASSERT_EQUAL_INT64(-5, datagen_to_file(path, &settings));
+    settings.hard = hard;
+    TEST_ASSERT_EQUAL_INT64(0, datagen_to_file(path, &settings));
+    FILE* in = fopen(hard, "rb");
+    TEST_ASSERT_NOT_NULL(in);
+    char magic[DATAGEN_MAGIC_SIZE];
+    TEST_ASSERT_EQUAL_size_t(DATAGEN_MAGIC_SIZE, fread(magic, 1, DATAGEN_MAGIC_SIZE, in));
+    TEST_ASSERT_EQUAL_MEMORY(DATAGEN_BINARY_MAGIC, magic, DATAGEN_MAGIC_SIZE);
+    fseek(in, 0, SEEK_END);
+    TEST_ASSERT_EQUAL_INT64(DATAGEN_MAGIC_SIZE + 2 * DATAGEN_RECORD_SIZE, ftell(in));
+    fclose(in);
+    remove(path);
+    remove(hard);
 }
 
 void test_datagen_progress() {

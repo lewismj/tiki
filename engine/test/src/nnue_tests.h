@@ -29,6 +29,8 @@ void test_datagen_book_index();
 void test_datagen_book_start_position();
 void test_datagen_discards_lopsided_openings();
 void test_datagen_abandons_at_the_node_limit();
+void test_datagen_abandoned_game_keeps_its_positions();
+void test_datagen_hard_file();
 void test_datagen_progress();
 void test_quiet_filter();
 

@@ -139,8 +139,24 @@ static void save_position(const board_t* board, datagen_format_t format, int ply
     position->score = board->side == white ? score : -score;
 }
 
+/* Writes a game's positions, 'result' is the game's for white. */
+static void write_positions(FILE* out, datagen_format_t format, datagen_position_t* positions, int count,
+                            double result) {
+    for (int i = 0; i < count; i++) {
+        if (format == datagen_binary) {
+            /* The game result for the side to move: 2 / 1 / 0. */
+            const int white_result = (int) (result * 2.0 + 0.5);
+            uint8_t* record = positions[i].record;
+            record[RECORD_RESULT] = (uint8_t) (record[RECORD_SIDE] == white ? white_result : 2 - white_result);
+            fwrite(record, 1, DATAGEN_RECORD_SIZE, out);
+        } else {
+            fprintf(out, "%s | %d | %.1f\n", positions[i].fen, positions[i].score, result);
+        }
+    }
+}
+
 /* Plays one game, returns positions written (0 if the random opening ended the game, or the game was
- * discarded or abandoned: then it's counted in 'stats'). */
+ * discarded). Discarded and abandoned games are counted in 'stats'. */
 static uint64_t play_game(FILE* out, const datagen_options_t* options, uint32_t* rng, uint32_t* book_rng,
                           board_t* board, search_state_t* search_state, datagen_position_t* positions,
                           datagen_stats_t* stats) {
@@ -196,7 +212,13 @@ static uint64_t play_game(FILE* out, const datagen_options_t* options, uint32_t*
         move_t mv = find_best_move(board, search_state, &limits);
         if (options->max_nodes && search_state->nodes >= options->max_nodes) {
             stats->abandoned++;
-            return 0;
+            if (options->hard != NULL) {
+                const int first = recorded > DATAGEN_HARD_POSITIONS ? recorded - DATAGEN_HARD_POSITIONS : 0;
+                save_position(board, options->format, ply, search_state->score, &positions[recorded]);
+                write_positions(options->hard, options->format, positions + first, recorded + 1 - first, result);
+                fflush(options->hard);
+            }
+            break;
         }
         const int score = board->side == white ? search_state->score : -search_state->score;
 
@@ -227,17 +249,7 @@ static uint64_t play_game(FILE* out, const datagen_options_t* options, uint32_t*
         parse_position(command, board, search_state);
     }
 
-    for (int i = 0; i < recorded; i++) {
-        if (options->format == datagen_binary) {
-            /* The game result for the side to move: 2 / 1 / 0. */
-            const int white_result = (int) (result * 2.0 + 0.5);
-            uint8_t* record = positions[i].record;
-            record[RECORD_RESULT] = (uint8_t) (record[RECORD_SIDE] == white ? white_result : 2 - white_result);
-            fwrite(record, 1, DATAGEN_RECORD_SIZE, out);
-        } else {
-            fprintf(out, "%s | %d | %.1f\n", positions[i].fen, positions[i].score, result);
-        }
-    }
+    write_positions(out, options->format, positions, recorded, result);
     return (uint64_t) recorded;
 }
 

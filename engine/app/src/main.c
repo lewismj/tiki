@@ -43,9 +43,10 @@ int main(int argc, char* argv[]) {
     }
 
     /* 'tiki datagen <file> [games] [depth] [seed] [--book <file>] [--random <plies>] [--max-open <cp>]
-     * [--max-nodes <nodes>] [--progress <games>] [--syzygy <dirs>]', NNUE training data (see training/README.md): the trainer's
-     * binary format for a .bin file, text otherwise. Random plies default to 8, or 2 with a book. With
-     * --syzygy (directories as SyzygyPath) games end in the tables (core/src/datagen.h). */
+     * [--max-nodes <nodes>] [--hard <file>] [--progress <games>] [--syzygy <dirs>]', NNUE training data
+     * (see training/README.md): the trainer's binary format for a .bin file, text otherwise. Random plies
+     * default to 8, or 2 with a book. --hard also saves the end of each game abandoned at --max-nodes.
+     * With --syzygy (directories as SyzygyPath) games end in the tables (core/src/datagen.h). */
     if (argc >= 3 && strcmp(argv[1], "datagen") == 0) {
         datagen_settings_t settings = { .games = 100, .depth = 8, .seed = 1, .book = NULL, .random_plies = -1,
                                         .max_open_score = 400, .max_nodes = 10000000, .progress_games = 100 };
@@ -56,6 +57,7 @@ int main(int argc, char* argv[]) {
             else if (strcmp(argv[i], "--random") == 0 && has_value) settings.random_plies = atoi(argv[++i]);
             else if (strcmp(argv[i], "--max-open") == 0 && has_value) settings.max_open_score = atoi(argv[++i]);
             else if (strcmp(argv[i], "--max-nodes") == 0 && has_value) settings.max_nodes = strtoull(argv[++i], NULL, 10);
+            else if (strcmp(argv[i], "--hard") == 0 && has_value) settings.hard = argv[++i];
             else if (strcmp(argv[i], "--progress") == 0 && has_value) settings.progress_games = atoi(argv[++i]);
             else if (strcmp(argv[i], "--syzygy") == 0 && has_value) settings.syzygy = argv[++i];
             else if (strncmp(argv[i], "--", 2) == 0) {
@@ -76,6 +78,10 @@ int main(int argc, char* argv[]) {
         if (settings.random_plies < 0) settings.random_plies = settings.book != NULL ? 2 : 8;
 
         int64_t written = datagen_to_file(argv[2], &settings);
+        if (written == -5) {
+            fprintf(stderr, "Could not open '%s', or it isn't the same format as '%s'.\n", settings.hard, argv[2]);
+            return EXIT_FAILURE;
+        }
         if (written == -4) {
             fprintf(stderr, "No Syzygy tablebases in '%s'.\n", settings.syzygy);
             return EXIT_FAILURE;

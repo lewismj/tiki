@@ -111,6 +111,8 @@ int main(int argc, char* argv[]) {
     RUN_TEST(test_datagen_book_start_position);
     RUN_TEST(test_datagen_discards_lopsided_openings);
     RUN_TEST(test_datagen_abandons_at_the_node_limit);
+    RUN_TEST(test_datagen_abandoned_game_keeps_its_positions);
+    RUN_TEST(test_datagen_hard_file);
     RUN_TEST(test_datagen_progress);
     RUN_TEST(test_quiet_filter);
     RUN_TEST(test_search_mate_in_one);

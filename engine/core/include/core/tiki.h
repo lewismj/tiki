@@ -41,12 +41,15 @@ typedef struct {
     int progress_games;     /* A progress line on stdout every this many games, 0 for none.            */
     const char* syzygy;     /* Syzygy table directories (as SyzygyPath), NULL for none: games end in   */
                             /* the tables (core/src/datagen.h).                                         */
+    const char* hard;       /* Also append the end of each abandoned game here, NULL for none          */
+                            /* (core/src/datagen.h).                                                    */
 } datagen_settings_t;
 
 /* Self-play NNUE training data appended to 'path' (formats in core/src/datagen.h): the trainer's
  * binary format if 'path' ends in .bin (a new file gets its header), text otherwise. Returns the
  * number of positions written, -1 if the file can't be opened, -2 if it exists and isn't binary data,
- * -3 if the book can't be read or has no positions, -4 if 'syzygy' was given and has no tables. */
+ * -3 if the book can't be read or has no positions, -4 if 'syzygy' was given and has no tables, -5 if
+ * the 'hard' file can't be opened, isn't binary data, or isn't the same format as 'path'. */
 int64_t datagen_to_file(const char* path, const datagen_settings_t* settings);
 
 /* Datagen's quiet test for FENs on stdin, one per line: writes "1" (quiet) or "0" to stdout for each

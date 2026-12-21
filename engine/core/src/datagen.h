@@ -36,8 +36,13 @@
  *
  * The depth is fixed, so nothing else bounds a search, and in some blocked endings (a fortress the
  * net scores as a win) singular extensions can keep one going for hours. A game with a search that
- * reaches max_nodes is abandoned: none of its positions are written. The opening's random moves are
- * the only ones drawn from the seed, so the games after it are the same as without the limit.
+ * reaches max_nodes is abandoned there: the positions before that search are written, with a draw as
+ * the result (it isn't known). The opening's random moves are the only ones drawn from the seed, so
+ * the games after it are the same as without the limit.
+ *
+ * With a 'hard' file, an abandoned game's last DATAGEN_HARD_POSITIONS written positions and the one
+ * whose search reached the limit (even in check, with the unfinished search's score) also go there,
+ * in the same format, to be scored again by a deeper search.
  *
  * With Syzygy tables loaded (syzygy_init), a game also ends at its first position in the tables,
  * with the tables' result (a win the fifty-move rule turns into a draw is a draw). That position is
@@ -49,6 +54,7 @@
 #define DATAGEN_WIN_SCORE 2000
 #define DATAGEN_TB_WIN_SCORE 1000   /* A tablebase win's recorded score (cp, side to move). */
 #define DATAGEN_WIN_PLIES 4
+#define DATAGEN_HARD_POSITIONS 20
 #define DATAGEN_HASH_MB 16
 #define DATAGEN_BINARY_MAGIC "TIKIBIN1"
 #define DATAGEN_MAGIC_SIZE 8
@@ -78,6 +84,7 @@ typedef struct {
     uint32_t seed;      /* Same seed, same games (single threaded).                               */
     datagen_format_t format;
     datagen_book_t* book;     /* Where games start, NULL for the start position.                  */
+    FILE* hard;               /* The end of each abandoned game, NULL for none.                   */
     FILE* progress;           /* A progress line every progress_games games, NULL for none.       */
     int progress_games;
 } datagen_options_t;
@@ -90,7 +97,7 @@ typedef struct {
 } datagen_stats_t;
 
 /* Plays the games and writes the positions to 'out', flushed after each game. Returns the number of
- * positions written, and fills 'stats' (NULL for none). */
+ * positions written to it, and fills 'stats' (NULL for none). */
 uint64_t datagen(FILE* out, const datagen_options_t* options, datagen_stats_t* stats);
 
 /**
