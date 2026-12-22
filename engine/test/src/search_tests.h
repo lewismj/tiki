@@ -55,6 +55,7 @@ void test_search_moves_restrict_root();
 void test_smp_helpers_grow_and_shrink();
 void test_fifty_move_rule_and_mate();
 void test_quiescence_in_check();
+void test_quiescence_mated_evasion();
 void test_quiescence_futility();
 void test_quiescence_stand_pat();
 void test_mate_distance_scores();

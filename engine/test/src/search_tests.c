@@ -1196,6 +1196,19 @@ void test_quiescence_futility() {
     TEST_ASSERT_TRUE(search_state.nodes > 1);
 }
 
+void test_quiescence_mated_evasion() {
+    /* In check, the first evasion (a capture) is mated by Qxh7 or Rxe8, but the king has a move that isn't. */
+    const char* fens[] = { "r4rk1/1b2bppB/p3pn2/qp1p2N1/P1nP1P2/2P1P3/2Q3PP/RNB1R1K1 b - - 0 1",
+                           "3rR1k1/p2P2pp/pbR5/5N2/6P1/6K1/3r4/8 b - - 8 1" };
+    for (int i = 0; i < 2; i++) {
+        board_t board;
+        search_state_t search_state;
+        limits_t limits;
+        setup_position(fens[i], &board, &search_state, &limits, 1);
+        TEST_ASSERT_GREATER_THAN_INT(-TB_WIN_MIN, quiescence(-INF, INF, &board, &search_state, &limits));
+    }
+}
+
 void test_quiescence_in_check() {
     board_t board;
     search_state_t search_state;

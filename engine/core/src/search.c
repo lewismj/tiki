@@ -909,8 +909,8 @@ static void verify_qmove(verify_feature_t feature, move_t mv, int alpha, int eva
  *     (adjusted_eval); at or above beta it returns moved QS_STAND_PAT_BLEND / 1024 of the way to beta.
  *     A new position's eval is saved straight away.
  *   - Out of check the moves are the TT move, captures and promotions except losing captures that
- *     aren't the TT move (ref_capture_class) and underpromotions; in check, every evasion, and only the first legal one
- *     is searched.
+ *     aren't the TT move (ref_capture_class) and underpromotions; in check, every evasion until a
+ *     legal one isn't a decisive loss (a mate score needs every evasion mated).
  *   - Once a stand pat is there: at most QS_MOVE_COUNT moves; with a piece besides pawns, a capture
  *     that doesn't win material (SEE >= 1), isn't a recapture and can't lift the stand pat
  *     plus QS_FUTILITY_MARGIN above alpha is skipped (that bound counts towards the best score), and a
@@ -1022,7 +1022,7 @@ static int quiescence_node(int alpha, int beta, board_t* board, search_state_t* 
                 best_move = mv;
                 if (score >= beta) break;
             }
-            /* In check only the first legal evasion is searched. */
+            /* In check only the first legal evasion that isn't a decisive loss is searched. */
             if (in_check) {
 #ifdef TIKI_VERIFY
                 for (int j = i + 1; j < buffer.index; j++) {
@@ -1032,7 +1032,7 @@ static int quiescence_node(int alpha, int beta, board_t* board, search_state_t* 
                     }
                 }
 #endif
-                if (!VERIFY_PLAIN) break;
+                if (best_score > -TB_WIN_MIN && !VERIFY_PLAIN) break;
             }
         }
     }

@@ -169,6 +169,7 @@ int main(int argc, char* argv[]) {
     RUN_TEST(test_quiescence_stand_pat);
     RUN_TEST(test_quiescence_futility);
     RUN_TEST(test_quiescence_in_check);
+    RUN_TEST(test_quiescence_mated_evasion);
     RUN_TEST(test_fifty_move_rule_and_mate);
     RUN_TEST(test_smp_helpers_grow_and_shrink);
     RUN_TEST(test_node_limit_stops_search);
