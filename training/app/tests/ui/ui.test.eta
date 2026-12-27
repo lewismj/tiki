@@ -1,0 +1,208 @@
+;;; tests/ui/ui.test.eta -- The app without a browser: every page renders, and
+;;; a run is started, stopped and restarted from its form and buttons, with a
+;;; stand-in for the trainer.
+
+(module tiki.ui.tests
+  (import std.test std.core std.collections std.fs std.regex std.time std.ui common.core.text domain.places domain.runlog data.files ui.session ui.shell)
+  (begin
+
+    (define dir (fs:path-normalize (fs:path-join (current-directory) ".eta" "fake-ui")))
+    (defun path (name) (under dir name))
+
+    ;; A stand-in, which only writes a log and files.
+    (define trainer (string-append (join-with (read-lines "tests/ui/fake_trainer.py") "\n") "\n"))
+
+    (defun remove-tree! (p) (when (folder? p) (for-each (lambda (n) (let ((x (under p n))) (if (folder? x) (remove-tree! x) (fs:delete-file x)))) (fs:list-directory p))))
+
+    (defun fresh (nets)
+      (for-each make-folders! (list (path nets) (path "scripts") (path "data")))
+      (remove-tree! (path nets))
+      (when (file-exists? (path (string-append nets "-state/state.json"))) (fs:delete-file (path (string-append nets "-state/state.json"))))
+      (write-text! (path "scripts/train_streaming.py") trainer)
+      (write-text! (path "data/a.bin") "0123")
+      (let ((s (session-state (path (string-append nets "-state")))))
+        (ui:set! s 'scripts (job-path (path "scripts")))
+        (ui:set! s 'trainer (list "python3" "-u" "train_streaming.py"))
+        (ui:set! s 'nets (job-path (path nets)))
+        (start-session! s)
+        (until s (lambda () (and (runs-read? s) (ui:get s 'machine))))
+        s))
+
+    ;; Let the app run until (done?), at most 40 s; whether it came to be.
+    (defun until (s done?)
+      (let ((end (+ (time:monotonic-ms) 40000)))
+        (let loop () (session-tick! s) (cond ((done?) #t) ((> (time:monotonic-ms) end) #f) (else (time:sleep-ms 50) (loop))))))
+
+    ;; The first element of a type, and with this label, on the page as sent,
+    ;; and what the page does when its events come.
+    (defun element (s type label)
+      (let* ((r (ui:render (app-view s)))
+             (node (let find ((n (car r)))
+                     (if (and (string=? type (hash-map-ref n "t")) (or (not label) (equal? label (hash-map-ref (hash-map-ref n "p") "label" #f)))) n
+                       (let loop ((kids (hash-map-ref n "c"))) (and (pair? kids) (or (find (car kids)) (loop (cdr kids)))))))))
+        (and node (cons (hash-map-ref node "p") (cdr r)))))
+    (defun buttons (s row) (let ((e (element s "tiki/controls" row))) (if e (map cadr (hash-map-ref (car e) "buttons")) '())))
+    (defun press! (s row name)
+      (let* ((e (element s "tiki/controls" row)) (i (and e (place-of name (map cadr (hash-map-ref (car e) "buttons"))))))
+        (unless i (error (string-append "no button " name " in " row)))
+        ((hash-map-ref (cdr e) (hash-map-ref (hash-map-ref (car e) "on-press") "$h")) (hash-map "index" i))))
+
+    (defun the-run (s name) (find-run s (under (nets-folder s) name)))
+    (defun fill! (s name epochs)
+      (for-each (lambda (f) (form-set! s (car f) (cdr f))) (list (cons 'name name) (cons 'epochs epochs) (cons 'data (list (job-path (path "data")))))))
+
+    (define test-pages
+      (make-test "every page renders, with and without runs"
+        (lambda ()
+          (let ((s (fresh "nets-pages")))
+            (for-each (lambda (p) (go-to-page! s p) (assert-true (pair? (ui:render (app-view s))))) pages)
+            (go-to-page! s "train")
+            (for-each (lambda (t) (ui:set! s 'form-tab t) (assert-true (pair? (ui:render (app-view s))))) '("run" "data" "learning" "checks"))
+            (for-each (lambda (st) (choose-stage! s "data" st) (go-to-page! s "data") (assert-true (pair? (ui:render (app-view s))))) '("prepare" "download" "convert" "relabel" "rescale" "map" "decisive" "fishtest" "split"))
+            (for-each (lambda (st) (choose-stage! s "networks" st) (go-to-page! s "networks") (assert-true (pair? (ui:render (app-view s))))) '("average" "permute" "tests"))
+            (go-to-page! s "train")
+            (press! s "Start" (car (buttons s "Start")))
+            (assert-true (regex:search "name" (ui:get s 'problem)) "a run needs a name")
+            (assert-equal '() (jobs-now s))
+            (end-session! s)))))
+
+    ;; Training of the user's own may be on this machine, so these start beside it.
+    (define test-train
+      (make-test "a run is trained, then trained again from an earlier epoch"
+        (lambda ()
+          (let ((s (fresh "nets-train")))
+            (go-to-page! s "train")
+            (fill! s "quick" "4")
+            (start-training! s #f)
+            (assert-equal #f (ui:get s 'problem))
+            (assert-true (until s (lambda () (let ((r (the-run s "quick"))) (and r (of r 'finished) (equal? '(4 3 2 1) (checkpoint-epochs r)))))))
+            (assert-true (until s (lambda () (string=? "Done" (job-state (car (jobs-now s)))))))
+            (assert-true (until s (lambda () (not (live? s (the-run s "quick"))))))
+            (assert-true (member "Change settings first" (buttons s "Restart")))
+            (assert-false (member "Restart" (buttons s "Restart")) "its last epoch: nothing is left to train")
+            (ui:set! s 'epoch 2)
+            (restart-run! s (the-run s "quick") 2 #f)
+            (assert-equal #f (ui:get s 'problem))
+            (assert-true (until s (lambda () (let ((r (the-run s "quick"))) (and (of r 'finished) (equal? (list 'resume (under (of r 'path) "tiki-2.pt") 3) (of r 'origin)))))))
+            (assert-equal '(1 2 3 4) (map car (run-epochs (the-run s "quick"))))
+            (end-session! s)))))
+
+    (define test-restart
+      (make-test "a run that is training is stopped and restarted from the epoch chosen"
+        (lambda ()
+          (let ((s (fresh "nets-restart")))
+            (go-to-page! s "train")
+            (fill! s "slow" "4")
+            (start-training! s #f)
+            (assert-true (until s (lambda () (let ((r (the-run s "slow"))) (and r (live? s r) (equal? 3 (of r 'epoch)) (equal? '(2 1) (checkpoint-epochs r)))))))
+            (let ((old (run-pid s (the-run s "slow"))))
+              (ui:set! s 'epoch 1)
+              (assert-true (any? (lambda (b) (starts-with? b "Stop and restart")) (buttons s "Restart")))
+              (restart-run! s (the-run s "slow") 1 #f)
+              (assert-equal #f (ui:get s 'problem))
+              (assert-true (until s (lambda () (of (the-run s "slow") 'finished))))
+              (assert-equal 'resume (car (of (the-run s "slow") 'origin)))
+              (assert-equal 2 (caddr (of (the-run s "slow") 'origin)))
+              (assert-equal '(1 2 3 4) (map car (run-epochs (the-run s "slow"))))
+              (assert-true (until s (lambda () (= 2 (length (filter (lambda (j) (not (job-running? j))) (jobs-now s)))))))
+              (assert-equal '("Done" "Stopped") (map job-state (jobs-now s)))
+              (assert-true (until s (lambda () (not (equal? old (run-pid s (the-run s "slow"))))))))
+            (end-session! s)))))
+
+    (define test-stop
+      (make-test "a run is stopped by its button, and what is kept is there again"
+        (lambda ()
+          (let ((s (fresh "nets-stop")))
+            (go-to-page! s "train")
+            (fill! s "slow-two" "4")
+            (start-training! s #f)
+            (assert-true (until s (lambda () (let ((r (the-run s "slow-two"))) (and r (live? s r) (equal? 3 (of r 'epoch)))))))
+            (assert-equal '("Stop after this epoch" "Stop now") (buttons s "This run"))
+            (press! s "This run" "Stop now")
+            (assert-true (until s (lambda () (string=? "Stopped" (run-status s (the-run s "slow-two"))))))
+            (assert-true (member "Fine-tune" (buttons s "This run")))
+            (fine-tune! s (the-run s "slow-two") #f)
+            (assert-equal "init" (form-ref s 'start))
+            (assert-equal (under (nets-folder s) "slow-two/tiki-2.pt") (form-ref s 'checkpoint))
+            (form-set! s 'name "kept")
+            (end-session! s)
+            (let ((again (session-state (path "nets-stop-state"))))
+              (start-session! again)
+              (assert-equal "kept" (form-ref again 'name))
+              (assert-equal 1 (length (jobs-now again)))
+              (assert-equal '("Killed" "Stopped" "Failed" "Done") (map (lambda (n) (job-state (list '(ended . 1) (cons 'exit n)))) '(137 130 1 0)))
+              (end-session! again))))))
+
+    ;; Runs as folders with a log of 3 epochs; `init` is what one began from.
+    (defun write-run! (nets name day init)
+      (let ((at (lambda (t) (string-append day " 10:00:0" t " "))))
+        (make-folders! (path (string-append nets "/" name)))
+        (for-each (lambda (f) (write-text! (path (string-append nets "/" name "/" f)) "0123456789")) '("tiki-1.pt" "tiki-1.nnue" "tiki-2.pt" "tiki-2.nnue" "tiki-3.pt" "tiki-3.nnue" "tiki-3-perm.nnue"))
+        (write-text! (path (string-append nets "/" name "/train.log"))
+          (string-append (at "0") "start (streaming): {'data': ['/d'], 'out': '/n/" name "', 'epochs': 3, 'init': " (if init (string-append "'" (job-path (path (string-append nets "/" init))) "'") "None") "}\n"
+            (at "1") "epoch 3: started, lr 0.001\n" (at "2") "epoch 3: train 0.002, validation 0.003, lr 0.001, 1s -> x\n" (at "3") "finished\n"))))
+    (defun names (runs) (sort string<? (map (lambda (r) (of r 'name)) runs)))
+    (defun files (nets name) (sort string<? (or (names-in (path (string-append nets "/" name))) '())))
+    (defun choose! (s . names) (choose-runs! s #t) (for-each (lambda (n) (tick! s (under (nets-folder s) n))) names))
+
+    (define test-tidy
+      (make-test "old runs are cleared, trimmed and deleted, and nothing else is"
+        (lambda ()
+          (let ((s (fresh "nets-tidy")))
+            (go-to-page! s "train")
+            (write-run! "nets-tidy" "base" "2026-11-01" #f)
+            (write-run! "nets-tidy" "tune" "2026-11-02" "base/tiki-2.pt")
+            (write-run! "nets-tidy" "other" "2026-11-03" #f)
+            (assert-true (until s (lambda () (and (= 3 (length (all-runs s))) (of (ui:get s 'machine) 'answered)))))
+            ;; Clearing takes them off the lists and leaves the files.
+            (compare! s (under (nets-folder s) "base"))
+            (press! s "Runs" "Clear old runs")
+            (assert-equal '() (listed-runs s))
+            (assert-equal '() (compared s))
+            (assert-equal 8 (length (files "nets-tidy" "base")))
+            (assert-true (pair? (ui:render (app-view s))))
+            (ui:set! s 'show-cleared #t)
+            (choose! s "base" "tune")
+            (press! s "Chosen runs" "Bring back")
+            (ui:set! s 'show-cleared #f)
+            (assert-equal '("base" "tune") (names (listed-runs s)))
+            (choose! s "tune")
+            (press! s "Chosen runs" "Clear the others")
+            (assert-equal '("tune") (names (listed-runs s)))
+            ;; It is kept, and a run that has written since is back.
+            (end-session! s)
+            (let ((s (session-state (path "nets-tidy-state"))))
+              (ui:set! s 'trainer (list "python3" "-u" "train_streaming.py"))
+              (start-session! s)
+              (go-to-page! s "train")
+              (assert-true (until s (lambda () (and (= 3 (length (all-runs s))) (ui:get s 'machine)))))
+              (assert-equal '("tune") (names (listed-runs s)))
+              (write-run! "nets-tidy" "other" "2026-11-04" #f)
+              (write-text! (path "nets-tidy/other/note.txt") "x")
+              (assert-true (until s (lambda () (equal? '("other" "tune") (names (listed-runs s))))))
+              ;; Trimming keeps the last epoch, and what another run began from.
+              (ui:set! s 'show-cleared #t)
+              (choose! s "base")
+              (press! s "Chosen runs" "Delete all but the last epoch")
+              (assert-equal #f (ui:get s 'problem))
+              (assert-equal '("tiki-2.pt" "tiki-3-perm.nnue" "tiki-3.nnue" "tiki-3.pt" "train.log") (files "nets-tidy" "base"))
+              ;; Deleting takes the folder, and only the runs chosen.
+              (choose! s "other")
+              (press! s "Chosen runs" "Delete this run")
+              (assert-equal #f (ui:get s 'problem))
+              (assert-false (folder? (path "nets-tidy/other")))
+              (assert-equal '("base" "tune") (names (all-runs s)))
+              (assert-equal 8 (length (files "nets-tidy" "tune")))
+              (assert-true (until s (lambda () (= 2 (length (all-runs s))))))
+              ;; Not while the log says it is training, and is new.
+              (write-text! (path "nets-tidy/tune/train.log") (string-append "2026-11-05 10:00:00 start (streaming): {'data': ['/d'], 'epochs': 3}\n2026-11-05 10:00:01 epoch 3: started, lr 0.001\n"))
+              (assert-true (until s (lambda () (not (of (the-run s "tune") 'finished)))))
+              (choose! s "base" "tune")
+              (delete-runs! s (ticked-runs s))
+              (assert-true (regex:search "tune was still writing" (ui:get s 'problem)))
+              (assert-equal 5 (length (files "nets-tidy" "base")) "nothing at all is deleted")
+              (end-session! s))))))
+
+    (make-folders! dir)
+    (define suite (make-group "ui" (list test-pages test-train test-restart test-stop test-tidy)))
+    (print-tap (run suite))))

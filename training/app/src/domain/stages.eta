@@ -1,0 +1,216 @@
+;;; domain/stages.eta -- The jobs besides training: getting data ready, and
+;;; what is done with networks. Each stage has the settings it uses and turns
+;;; them into steps (domain/script.eta), commands of the training folder.
+;;;
+;;; Settings are shared: the months and the folders are the same on every stage.
+
+(module domain.stages
+  (import std.core std.collections std.regex common.core.text domain.months domain.script)
+  (export stage-fields field-of new-settings stages-of find-stage stage-name stage-title stage-about stage-keys stage-steps month-folders month-files)
+  (begin
+
+    ;; (key label kind default hint). A kind is text, flag, folder, file, files
+    ;; (paths, a line each) or save (a file to write).
+    (define stage-fields
+      '((months "Months" text "" "2026-11, or a range 2023-01:2026-10")
+        (download-dir "Dumps" folder "/mnt/f/lichess2" "Lichess's .pgn.zst files, about 30 GB a month")
+        (converted-dir "Converted" folder "/mnt/f/lichess2/data-2000-s100" "")
+        (relabelled-dir "Relabelled" folder "/mnt/f/lichess2/data-2000-s100-tb" "")
+        (rescaled-dir "Rescaled" folder "/mnt/f/lichess2/data-2000-s100-tb-s335" "")
+        (mapped-dir "Mapped" folder "/mnt/f/lichess2/data-2000-s100-tb-s335-mapped" "")
+        (map-file "Curve" file "/mnt/f/lichess2/label-map/lichess-map-2026-02-to-2026-10.json" "From label_map.py fit")
+        (tables "Syzygy tables" folder "/mnt/f/syzygy/wdl" "")
+        (retries "Retries of a download" text "10" "")
+        (reserve-gb "Leave free (GB)" text "10" "")
+        (min-elo "Lowest rating" text "2000" "")
+        (sample "Part of the positions kept" text "1.0" "")
+        (skip-plies "Opening plies left out" text "16" "")
+        (max-score "Largest score kept (cp)" text "3000" "")
+        (threads "Threads" text "0" "0: the tool's own choice")
+        (scale-to "Scale to" text "335" "")
+        (fit-only "Only show each month's scale" flag #f "")
+        (force "Write over what exists" flag #f "")
+        (decisive-dir "Decisive, converted" folder "/mnt/f/lichess2/decisive-2000" "")
+        (decisive-tb-dir "Decisive, relabelled" folder "/mnt/f/lichess2/decisive-2000-tb" "")
+        (decisive-out-dir "Decisive, ready" folder "/mnt/f/lichess2/decisive-2000-tb-3000" "")
+        (fishtest-dir "Fishtest data" folder "/mnt/f/fishtest-data" "")
+        (split-source "Self-play data" folder "/mnt/f/datagen-tb-1225" "Relabelled .bin files")
+        (split-dir "Split into" folder "" "A new folder, such as /mnt/f/datagen-split-1226")
+        (checkpoints "Checkpoints" files "" "Two or more .pt files, a line each")
+        (weights "Weights" text "" "One for each, such as 1 3; blank: equal")
+        (average-out "Network to write" save "" "A new .nnue file")
+        (permute-in "Network" file "" "An exported .nnue file")
+        (permute-out "Network to write" save "" "A new .nnue file")
+        (permute-data "Sample positions from" files "/mnt/f/fishtest-data/fishtest-2026-11.bin\n/mnt/f/lichess2/data-2000-s100-tb-s335-mapped/lichess-2026-10.bin" "Training data, a .bin file a line")
+        (tiki-app "tiki (built for Linux)" file "" "Blank: the check against the engine is left out")))
+
+    (defun field-of (key) (assoc key stage-fields))
+    (defun new-settings () (foldl (lambda (h f) (hash-map-assoc h (car f) (list-ref f 3))) (hash-map) stage-fields))
+
+    ;; The folders a month goes through, as (key heading file-before file-after).
+    (define month-folders
+      '((download-dir "Dump" "lichess_db_standard_rated_" ".pgn.zst") (converted-dir "Converted" "lichess-" ".bin") (relabelled-dir "Relabelled" "lichess-" ".bin")
+        (rescaled-dir "Rescaled" "lichess-" ".bin") (mapped-dir "Mapped" "lichess-" ".bin")))
+
+    ;; The months in a folder's names: ("2026-10" ...).
+    (defun month-files (folder names)
+      (filter (lambda (x) x)
+        (map (lambda (n) (let ((m (regex:search (string-append "^" (caddr folder) "(\\d{4}-\\d\\d)" (regex:quote (list-ref folder 3)) "$") n))) (and m (regex-match-group m 1)))) names)))
+
+    ;; --- reading the settings ------------------------------------------
+
+    (defun label (key) (cadr (field-of key)))
+    (defun text (set key) (trim (hash-map-ref set key)))
+    (defun flag (set key) (hash-map-ref set key))
+    (defun needed (set key) (let ((v (text set key))) (when (string=? v "") (error (string-append (label key) ": needed"))) v))
+    (defun a-number (set key least)
+      (let ((v (text set key)))
+        (unless (and (number-of v) (>= (number-of v) least)) (error (string-append (label key) ": a number, at least " (number->string least))))
+        v))
+    (defun a-whole (set key least)
+      (unless (regex:search "^\\d+$" (text set key)) (error (string-append (label key) ": a whole number")))
+      (a-number set key least))
+    (defun lines (set key) (filter (lambda (l) (not (string=? "" l))) (map trim (vector->list (regex:split "\\n" (hash-map-ref set key))))))
+    (defun months-of (set) (expand-months (text set 'months)))
+    (defun months-needed (set) (let ((m (months-of set))) (when (null? m) (error "Months: needed")) m))
+    (defun threads-of (set) (if (member (text set 'threads) '("" "0")) '() (list "--threads" (a-whole set 'threads 1))))
+
+    (define python '("python3" "-u"))
+    (defun dump (set month) (under (needed set 'download-dir) (string-append "lichess_db_standard_rated_" month ".pgn.zst")))
+    (defun data (folder month) (under folder (string-append "lichess-" month ".bin")))
+    (defun folder! (path) (make-step (list "mkdir" "-p" path)))
+    (defun different! (set a b) (when (string=? (needed set a) (needed set b)) (error (string-append (label a) " and " (label b) " are the same folder"))))
+    (defun new-file! (exists? path) (when (exists? path) (error (string-append path " exists already: choose another name"))) path)
+
+    ;; The C programs are built the first time.
+    (defun built (exists? name) (if (exists? (under name name)) '() (list (make-step (list "make" "-C" name)))))
+    (defun program (name) (list "stdbuf" "-oL" (under name name)))
+
+    ;; --- the stages ----------------------------------------------------
+
+    (defun download-steps (set exists?)
+      (list (make-step (append python (list "lichess_download.py" "--download-dir" (needed set 'download-dir) "--months") (months-needed set)
+                         (list "--retries" (a-whole set 'retries 0) "--reserve-gb" (a-number set 'reserve-gb 0))))))
+
+    (defun convert-command (set)
+      (append (program "lichess_convert") (list "--min-elo" (a-whole set 'min-elo 0) "--skip-plies" (a-whole set 'skip-plies 0))
+        (threads-of set)))
+
+    (defun convert-steps (set exists?)
+      (let ((out (needed set 'converted-dir)) (command (append (convert-command set) (list "--max-score" (a-whole set 'max-score 1) "--sample" (a-number set 'sample 0)))))
+        (append (built exists? "lichess_convert") (list (folder! out))
+          (map (lambda (m) (make-step (append command (list (dump set m) (data out m))) (list (data out m)))) (months-needed set)))))
+
+    ;; A month at a time from one folder to the next; without months the whole
+    ;; folder, of which the tools leave what is done.
+    (defun by-month (set from to command)
+      (different! set from to)
+      (let ((source (needed set from)) (target (needed set to)) (months (months-of set)) (force (flag set 'force)))
+        (cons (folder! target)
+          (if (null? months)
+            (list (make-step (append command (list source target))))
+            (map (lambda (m) (make-step (append command (list (data source m) (data target m))) (if force '() (list (data target m))))) months)))))
+
+    (defun forced (set) (if (flag set 'force) '("--force") '()))
+    (defun relabel-command (set) (append (program "syzygy_relabel") (list "--tb" (needed set 'tables)) (threads-of set)))
+
+    (defun relabel-steps (set exists?)
+      (append (built exists? "syzygy_relabel") (by-month set 'converted-dir 'relabelled-dir (append (relabel-command set) (forced set)))))
+
+    (defun rescale-steps (set exists?)
+      (if (flag set 'fit-only)
+        (let ((source (needed set 'relabelled-dir)) (months (months-of set)))
+          (map (lambda (path) (make-step (append python (list "rescale.py" "--fit-only" path)))) (if (null? months) (list source) (map (lambda (m) (data source m)) months))))
+        (by-month set 'relabelled-dir 'rescaled-dir (append python (list "rescale.py" "--scale-to" (a-number set 'scale-to 1)) (forced set)))))
+
+    ;; label_map.py takes its paths before its options.
+    (defun map-steps (set exists?)
+      (different! set 'rescaled-dir 'mapped-dir)
+      (let ((source (needed set 'rescaled-dir)) (target (needed set 'mapped-dir)) (curve (needed set 'map-file)))
+        (cons (folder! target)
+          (map
+            (lambda (m)
+              (make-step (append python (list "label_map.py" "apply" (data source m) (data target m) "--map" curve) (forced set))
+                (if (flag set 'force) '() (list (data target m)))))
+            ;; Months have curves of their own, so never the whole folder.
+            (months-needed set)))))
+
+    ;; All five, for the months that are not mapped yet.
+    (defun prepare-steps (set exists?)
+      (let* ((months (months-needed set)) (final (needed set 'mapped-dir)) (todo (filter (lambda (m) (not (exists? (data final m)))) months)))
+        (when (null? todo) (error (string-append "Nothing to do: every month is in " final)))
+        (let* ((with (lambda (ms) (foldl (lambda (h x) (hash-map-assoc h (car x) (cdr x))) set (list (cons 'months (join-with ms " ")) (cons 'force #f) (cons 'fit-only #f)))))
+               (fetch (filter (lambda (m) (not (or (exists? (data (needed set 'converted-dir) m)) (exists? (dump set m))))) todo)) (set (with todo)))
+          (append (if (null? fetch) '() (download-steps (with fetch) exists?))
+            (convert-steps set exists?) (relabel-steps set exists?) (rescale-steps set exists?) (map-steps set exists?)))))
+
+    ;; Won and lost positions, which the usual conversion leaves out.
+    (defun decisive-steps (set exists?)
+      (let* ((a (needed set 'decisive-dir)) (b (needed set 'decisive-tb-dir)) (c (needed set 'decisive-out-dir)) (months (months-needed set)))
+        (different! set 'decisive-dir 'decisive-tb-dir)
+        (different! set 'decisive-tb-dir 'decisive-out-dir)
+        (when (every? (lambda (m) (exists? (data c m))) months) (error (string-append "Nothing to do: every month is in " c)))
+        (append (built exists? "lichess_convert") (built exists? "syzygy_relabel") (list (folder! a) (folder! b))
+          (map (lambda (m) (make-step (append (convert-command set) (list "--decisive-only" "1000" (dump set m) (data a m))) (list (data a m)))) months)
+          (map (lambda (m) (make-step (append (relabel-command set) (list (data a m) (data b m))) (list (data b m)))) months)
+          (list (make-step (append python (list "decisive_scores.py" b c "--old-base" "1000" "--base" "3000")))))))
+
+    (defun fishtest-steps (set exists?)
+      (let* ((months (months-needed set)) (years (foldl (lambda (ys m) (let ((y (substring m 0 4))) (if (member y ys) ys (append ys (list y))))) '() months)))
+        (map
+          (lambda (y)
+            (make-step (append (list "bash" "fishtest_convert.sh" (substring y 2 4)) (map (lambda (m) (substring m 5 7)) (filter (lambda (m) (starts-with? m y)) months)))
+              '() (list (cons "OUT" (needed set 'fishtest-dir)))))
+          years)))
+
+    (defun split-steps (set exists?)
+      (list (make-step (append python (list "split_datagen.py" (needed set 'split-source) (needed set 'split-dir))))))
+
+    (defun average-steps (set exists?)
+      (let ((files (lines set 'checkpoints)) (weights (split-words (text set 'weights))))
+        (when (< (length files) 2) (error "Checkpoints: at least two"))
+        (unless (or (null? weights) (= (length weights) (length files))) (error (string-append "Weights: one for each of the " (number->string (length files)) " checkpoints")))
+        (unless (every? number-of weights) (error "Weights: numbers, such as 1 3"))
+        (list (make-step (append python (list "nnue_average.py") files (list "-o" (new-file! exists? (needed set 'average-out))) (if (null? weights) '() (cons "--weights" weights)))))))
+
+    (defun permute-steps (set exists?)
+      (let ((files (lines set 'permute-data)))
+        (when (null? files) (error (string-append (label 'permute-data) ": needed")))
+        (list (make-step (append python (list "permute_net.py" (needed set 'permute-in) (new-file! exists? (needed set 'permute-out)) "--data") files)))))
+
+    (defun test-steps (set exists?)
+      (let ((tiki (text set 'tiki-app)))
+        (list (make-step (append python '("-m" "unittest" "discover" "-s" "tests")) '() (if (string=? tiki "") '() (list (cons "TIKI_APP" tiki)))))))
+
+    ;; (name page title about keys steps)
+    (define stages
+      (list
+        (list "prepare" "data" "Prepare months"
+          "Everything a Lichess month needs before it is trained on: download, convert, relabel, rescale and map. What is done already is left as it is."
+          '(months download-dir converted-dir relabelled-dir rescaled-dir mapped-dir tables map-file) prepare-steps)
+        (list "download" "data" "Download" "Lichess's monthly dumps. A part-finished download carries on." '(months download-dir retries reserve-gb) download-steps)
+        (list "convert" "data" "Convert" "The analysed positions of each dump, as training data."
+          '(months download-dir converted-dir min-elo sample skip-plies max-score) convert-steps)
+        (list "relabel" "data" "Relabel" "Game results replaced by the tablebases' where they cover the position. Without months, the whole folder."
+          '(months converted-dir relabelled-dir tables force) relabel-steps)
+        (list "rescale" "data" "Rescale" "Every month's scores put on one scale. Without months, the whole folder." '(months relabelled-dir rescaled-dir scale-to fit-only force) rescale-steps)
+        (list "map" "data" "Map to Stockfish" "Scores put through a curve onto Stockfish's own scale. The curve must be the one fitted for those months."
+          '(months rescaled-dir mapped-dir map-file force) map-steps)
+        (list "decisive" "data" "Decisive positions" "The won and lost positions that the usual conversion leaves out: converted, relabelled and scored. The last step writes every month of its folder again."
+          '(months download-dir decisive-dir decisive-tb-dir decisive-out-dir tables min-elo skip-plies) decisive-steps)
+        (list "fishtest" "data" "Fishtest games" "Stockfish's own test games, downloaded and converted a month at a time." '(months fishtest-dir) fishtest-steps)
+        (list "split" "data" "Split self-play" "Relabelled self-play data as a core and a middlegame file, to give each a fixed share of a run." '(split-source split-dir) split-steps)
+        (list "average" "networks" "Average checkpoints" "One network from several checkpoints of the same run, or of fine-tunes of the same parent." '(checkpoints weights average-out) average-steps)
+        (list "permute" "networks" "Reorder for speed" "The same network with its inputs in an order the engine evaluates faster. Its bench must not change." '(permute-in permute-out permute-data) permute-steps)
+        (list "tests" "networks" "Test the trainer" "The training scripts' own tests, before a long run after changing them." '(tiki-app) test-steps)))
+
+    (defun stages-of (page) (filter (lambda (st) (string=? page (cadr st))) stages))
+    (defun find-stage (name) (let ((hit (filter (lambda (st) (string=? name (car st))) stages))) (and (pair? hit) (car hit))))
+    (define stage-name car)
+    (define stage-title caddr)
+    (defun stage-about (st) (list-ref st 3))
+    (defun stage-keys (st) (list-ref st 4))
+
+    ;; Its steps, or an error saying what is missing. (exists? path) looks for
+    ;; a job's path, a relative one being in the training folder.
+    (defun stage-steps (st set exists?) ((list-ref st 5) set exists?))))

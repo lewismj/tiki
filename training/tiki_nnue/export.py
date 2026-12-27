@@ -1,6 +1,8 @@
-"""Quantisation and the network file format (engine/core/src/nnue/nnue.h), version 9:
+"""Quantisation and the network file format (engine/core/src/nnue/nnue.h), version 9, or 11 with threat features:
 
     char magic[8] = "TIKINNUE", uint32 version, uint32 inputs, uint32 hidden,
+    (version 11: uint32 threat_inputs, uint32 threat_width, then after ft_bias:
+     int8 threat_weights[threat_inputs][threat_width] at QA, adding to the accumulator's values threat_columns)
     int16 ft_weights[inputs][hidden], int16 ft_bias[hidden],
     int8  l1_weights[OUTPUT_BUCKETS][L1][hidden], int32 l1_bias[OUTPUT_BUCKETS][L1],
     int16 skip_weights[OUTPUT_BUCKETS][2][hidden],
@@ -25,10 +27,12 @@ import struct
 import numpy as np
 
 from .features import INPUTS, OUTPUT_BUCKETS, active_features, parse_fen, position_bucket
-from .model import L1, L2, OUT_INPUTS, QA, QH, QO, QS, QW, SCALE, SKIP
+from .model import L1, L2, OUT_INPUTS, QA, QH, QO, QS, QW, SCALE, SKIP, THREAT_WIDTH, threat_columns
+from .threats import THREAT_INPUTS, threat_features
 
 MAGIC = b"TIKINNUE"
 VERSION = 9
+THREAT_VERSION = 11         # Version 9 plus the threat features' rows (THREAT_WIDTH wide; 10 had full-width rows).
 QU = 127                    # Hidden layer activations, 0..127 (u8 in the engine): 1.0 is 127.
 SKIP_WEIGHT_MAX = 127 * 16  # The engine rejects a skip weight beyond this (nnue.h NNUE_SKIP_WEIGHT_MAX, 2032).
 
@@ -48,7 +52,7 @@ def quantise(model):
     skip_weights = to_int(l1[:, list(SKIP), :], QS, np.int16)               # [OUTPUT_BUCKETS, 2, hidden]
     if np.abs(skip_weights.astype(np.int64)).max() > SKIP_WEIGHT_MAX:
         raise ValueError("skip weights beyond the engine's range, clip them in training")
-    return {
+    network = {
         "ft_weights": to_int(model.feature_weights(), QA, np.int16),     # [INPUTS, hidden]
         "ft_bias": to_int(model.ft_bias, QA, np.int16),                   # [hidden]
         "l1_weights": l1_weights,
@@ -59,11 +63,15 @@ def quantise(model):
         "out_weights": to_int(model.out_weight, QO, np.int16),            # [OUTPUT_BUCKETS, OUT_INPUTS]
         "out_bias": to_int(model.out_bias, QU * QO, np.int32),            # [OUTPUT_BUCKETS]
     }
+    if model.threats:
+        network["threat_weights"] = to_int(model.threat.weight, QA, np.int8)   # [THREAT_INPUTS, THREAT_WIDTH]
+    return network
 
 
 # The arrays of a network in file order: name, shape (hidden for the accumulator width), file dtype.
-def _layout(hidden):
-    return [("ft_weights", (INPUTS, hidden), "<i2"), ("ft_bias", (hidden,), "<i2"),
+def _layout(hidden, threats=False):
+    threat_rows = [("threat_weights", (THREAT_INPUTS, THREAT_WIDTH), "i1")] if threats else []
+    return [("ft_weights", (INPUTS, hidden), "<i2"), ("ft_bias", (hidden,), "<i2"), *threat_rows,
             ("l1_weights", (OUTPUT_BUCKETS, L1, hidden), "i1"), ("l1_bias", (OUTPUT_BUCKETS, L1), "<i4"),
             ("skip_weights", (OUTPUT_BUCKETS, len(SKIP), hidden), "<i2"),
             ("l2_weights", (OUTPUT_BUCKETS, L2, 2 * L1), "i1"), ("l2_bias", (OUTPUT_BUCKETS, L2), "<i4"),
@@ -72,26 +80,37 @@ def _layout(hidden):
 
 def write_network(network, path):
     hidden = network["ft_bias"].shape[0]
+    threats = "threat_weights" in network
     with open(path, "wb") as file:
         file.write(MAGIC)
-        file.write(struct.pack("<III", VERSION, INPUTS, hidden))
-        for name, shape, dtype in _layout(hidden):
+        if threats:
+            file.write(struct.pack("<IIIII", THREAT_VERSION, INPUTS, hidden, THREAT_INPUTS, THREAT_WIDTH))
+        else:
+            file.write(struct.pack("<III", VERSION, INPUTS, hidden))
+        for name, shape, dtype in _layout(hidden, threats):
             if network[name].shape != shape:
                 raise ValueError(f"{name} is {network[name].shape}, the format has {shape}")
             file.write(network[name].astype(dtype).tobytes())
 
 
 def read_network(path):
-    """The network at 'path' as numpy arrays (version 9 only)."""
+    """The network at 'path' as numpy arrays (version 9, or 11 with "threat_weights")."""
     with open(path, "rb") as file:
         data = file.read()
     if data[:8] != MAGIC:
         raise ValueError("not a tiki network")
     version, inputs, hidden = struct.unpack_from("<III", data, 8)
-    if version != VERSION or inputs != INPUTS:
-        raise ValueError(f"unsupported network: version {version}, {inputs} inputs (this trainer reads version "
-                         f"{VERSION}, {INPUTS} inputs)")
+    if version not in (VERSION, THREAT_VERSION) or inputs != INPUTS:
+        raise ValueError(f"unsupported network: version {version}, {inputs} inputs (this trainer reads versions "
+                         f"{VERSION} and {THREAT_VERSION}, {INPUTS} inputs)")
+    threats = version == THREAT_VERSION
     offset = 20
+    if threats:
+        threat_inputs, threat_width = struct.unpack_from("<II", data, offset)
+        if threat_inputs != THREAT_INPUTS or threat_width != THREAT_WIDTH:
+            raise ValueError(f"unsupported network: {threat_inputs} threat inputs {threat_width} wide (this trainer "
+                             f"has {THREAT_INPUTS}, {THREAT_WIDTH} wide)")
+        offset += 8
 
     def take(shape, dtype):
         nonlocal offset
@@ -101,7 +120,7 @@ def read_network(path):
         return values.reshape(shape)
 
     network = {name: take(shape, dtype).astype(np.dtype(dtype).newbyteorder("="))
-               for name, shape, dtype in _layout(hidden)}
+               for name, shape, dtype in _layout(hidden, threats)}
     if offset != len(data):
         raise ValueError("trailing data after the network")
     return network
@@ -114,7 +133,7 @@ def dequantise(network):
     from .model import TikiNNUE
 
     hidden = network["ft_bias"].shape[0]
-    model = TikiNNUE(hidden=hidden)
+    model = TikiNNUE(hidden=hidden, threats="threat_weights" in network)
 
     def f64(array, scale):
         return torch.from_numpy(array.astype(np.float64) / scale)
@@ -132,6 +151,8 @@ def dequantise(network):
         model.l2_bias.copy_(f64(network["l2_bias"], QH))
         model.out_weight.copy_(f64(network["out_weights"], QO))
         model.out_bias.copy_(f64(network["out_bias"], QU * QO))
+        if model.threats:
+            model.threat.weight.copy_(f64(network["threat_weights"], QA))
     return model
 
 
@@ -187,6 +208,15 @@ def quantised_eval(network, fen):
             acc += network["ft_weights"][feature]
         if acc.min() < -32768 or acc.max() > 32767:
             raise ValueError("accumulator overflows int16")
+        if "threat_weights" in network:
+            # The engine's threat accumulator is int16 too, added to the piece features' saturating: the clamp to
+            # 0..QA after it gives the same as this exact sum.
+            threat = np.zeros(THREAT_WIDTH, dtype=np.int64)
+            for feature in threat_features(pieces, perspective):
+                threat += network["threat_weights"][feature]
+            if threat.min() < -32768 or threat.max() > 32767:
+                raise ValueError("threat accumulator overflows int16")
+            acc[threat_columns(len(acc)).numpy()] += threat
         return acc
 
     bucket = position_bucket(pieces, side)

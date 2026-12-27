@@ -1,0 +1,45 @@
+;;; data/files.eta -- Reading and writing this machine's files, and what the
+;;; app keeps between sessions: the forms, the folders and the jobs, as JSON.
+
+(module data.files
+  (import std.core std.collections std.fs std.io std.json std.os std.regex common.core.text)
+  (export read-lines write-text! make-folders! folder? size-of names-in state-folder load-state save-state! ->json json->)
+  (begin
+
+    (defun read-lines (path)
+      (let ((in (open-input-file path)))
+        (let loop ((acc '()))
+          (let ((l (read-line in))) (if (string? l) (loop (cons l acc)) (begin (close-port in) (reverse acc)))))))
+
+    (defun write-text! (path text) (let ((out (open-output-file path))) (write-string text out) (close-port out)))
+
+    (defun folder? (path) (equal? #t (catch (fs:directory? path))))
+    (defun make-folders! (path)
+      (unless (folder? path)
+        (unless (string=? path (parent-of path)) (make-folders! (parent-of path)))
+        (unless (folder? path) (fs:make-directory path))))
+
+    ;; #f for what is not there or cannot be read.
+    (defun size-of (path) (let ((n (catch (fs:file-size path)))) (and (number? n) n)))
+    (defun names-in (path) (let ((r (if (folder? path) (catch (cons 'ok (fs:list-directory path))) #f))) (and (pair? r) (eq? 'ok (car r)) (cdr r))))
+
+    ;; TIKI_TRAINING_DIR, or .config/tiki-training in the home folder.
+    (defun state-folder ()
+      (let ((given (os:getenv "TIKI_TRAINING_DIR")) (home (os:getenv (if (windows?) "USERPROFILE" "HOME"))))
+        (fs:path-normalize (if (string? given) given (fs:path-join (if (string? home) home (current-directory)) ".config" "tiki-training")))))
+
+    ;; Lists and pairs as JSON arrays, symbols as strings.
+    (defun ->json (v)
+      (cond ((null? v) (vector)) ((pair? v) (list->vector (map ->json (proper v)))) ((vector? v) (vector-map ->json v)) ((symbol? v) (symbol->string v)) (else v)))
+    (defun proper (v) (cond ((null? v) '()) ((pair? v) (cons (car v) (proper (cdr v)))) (else (list v))))
+    (defun json-> (v) (if (vector? v) (map json-> (vector->list v)) v))
+
+    ;; What was saved, a hash with string keys; an empty one if there is none
+    ;; or it cannot be read.
+    (defun load-state (folder)
+      (let* ((path (under folder "state.json")) (r (if (file-exists? path) (catch (json:read-string (join-with (read-lines path) "\n") 'keep-integers-exact? #t)) #f)))
+        (if (hash-map? r) r (hash-map))))
+
+    (defun save-state! (folder state)
+      (make-folders! folder)
+      (write-text! (under folder "state.json") (json:write-string state)))))

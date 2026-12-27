@@ -1,0 +1,99 @@
+;;; trainer/positions.eta -- Positions given as text: a FEN's pieces, and the
+;;; conversion of 'fen | score | result' files (White's point of view, as
+;;; datagen writes them) to the trainer's own (trainer/records.eta).
+
+(module trainer.positions
+  (import std.core std.collections std.fs std.io std.math std.regex std.torch common.core.text)
+  (export fen-pieces convert-text!)
+  (begin
+
+    (define letters "PNBRQKpnbrqk")
+    (define codes (let ((v (make-vector 128 #f))) (for-each (lambda (i) (vector-set! v (char->integer (string-ref letters i)) i)) (iota 12)) v))
+    (define most-pieces 32)
+
+    ;; (piece * 64 + square ...) in the order of the FEN, then `pad` up to 32;
+    ;; and the side to move, 1 for black: a pair.
+    (defun fen-pieces (fen pad)
+      (let loop ((i 0) (sq 0) (n 0) (out '()))
+        (let* ((ch (string-ref fen i)) (k (char->integer ch)))
+          (cond ((equal? ch #\space)
+                 (when (> n most-pieces) (error (string-append "more than 32 pieces: " fen)))
+                 (cons (reverse (let fill ((n n) (out out)) (if (= n most-pieces) out (fill (+ n 1) (cons pad out))))) (if (equal? #\w (string-ref fen (+ i 1))) 0 1)))
+            ((equal? ch #\/) (loop (+ i 1) sq n out))
+            ((and (> k 48) (< k 57)) (loop (+ i 1) (+ sq (- k 48)) n out))
+            ((and (< k 128) (vector-ref codes k)) (loop (+ i 1) (+ sq 1) (+ n 1) (cons (+ (* 64 (vector-ref codes k)) sq) out)))
+            (else (error (string-append "not a position: " fen)))))))
+
+    ;; --- a file of them -------------------------------------------------
+
+    ;; A text is converted many lines at once, as a tensor of its bytes: going
+    ;; through it a character at a time would take hours for a few months'
+    ;; games.
+
+    (define bytes-at-once 33554432)
+    ;; What each byte of a FEN's first field is: a piece's code, or -1; and how
+    ;; many squares it passes, 100 if it has no place there.
+    (define byte-codes (map (lambda (k) (or (and (< k 128) (vector-ref codes k)) -1)) (iota 256)))
+    (define byte-steps (map (lambda (k) (cond ((= k 47) 0) ((and (> k 48) (< k 57)) (- k 48)) ((and (< k 128) (vector-ref codes k)) 1) (else 100))) (iota 256)))
+
+    (defun whole (t) (to-dtype t 'int64))
+    ;; How much of `t`, a value for each byte, is in the bytes from..to of
+    ;; each line.
+    (defun between (t from to) (let ((sums (cat (list (zeros '(1) 'int64) (cumsum (whole t) 0)) 0))) (t- (index sums (list to)) (index sums (list from)))))
+    (defun marks (bytes k) (reshape (nonzero (t= bytes k)) '(-1)))
+    (defun must! (ok lines-of what) (unless (item (tall ok)) (error (string-append "line " (number->string (+ 1 (lines-of (item (argmin (to-dtype ok 'uint8)))))) ": " what))))
+
+    ;; The records of the lines in `bytes`, which end with a newline: [lines, 34]
+    ;; of 16 bits. `before` lines came earlier.
+    (defun records-of (bytes before)
+      (let* ((ends (marks bytes 10)) (starts (cat (list (zeros '(1) 'int64) (t+ (narrow ends 0 0 (- (car (shape ends)) 1)) 1)) 0)) (inked (whole (t> bytes 32)))
+             (kept (t> (between inked starts ends) 0)) (numbers (masked-select (arange 0 (car (shape ends)) 1 'int64) kept)) (n (car (shape numbers))))
+        (if (= n 0) #f
+          (let* ((from (masked-select starts kept)) (to (masked-select ends kept)) (line (lambda (i) (+ before (item (index numbers (list i)))))) (bars (marks bytes 124)))
+            (must! (t= (between (t= bytes 124) from to) 2) line "expected 'fen | score | result'")
+            (let* ((bars (reshape bars (list n 2))) (one (contiguous (index bars '(all 0)))) (two (contiguous (index bars '(all 1)))) (spaces (marks bytes 32)) (count (car (shape spaces)))
+                   (after (if (= count 0) one (least one (index spaces (list (tclamp (searchsorted spaces from) 0 (- count 1))))))) (row (lambda (at) (searchsorted to at)))
+                   ;; The board: every byte before the line's first space.
+                   (board (t> (cumsum (index-add (index-add (zeros (list (+ 1 (car (shape bytes)))) 'int64) 0 from (ones (list n) 'int64)) 0 after (full-of n -1)) 0) 0)) (board (narrow board 0 0 (car (shape bytes))))
+                   (at (reshape (nonzero board) '(-1))) (here (whole (index bytes (list at)))) (steps (index (from-list byte-steps 'int64) (list here))) (kinds (index (from-list byte-codes 'int64) (list here))) (rows (row at))
+                   (squares (bincount rows steps n)) (pieces (bincount (masked-select rows (t>= kinds 0)) #f n)))
+              (must! (logical-and (t= squares 64) (t<= pieces most-pieces)) line "not a position")
+              (let* ((sq (t- (t- (cumsum steps 0) steps) (t* rows 64))) (is (t>= kinds 0)) (owner (masked-select rows is)) (place (t- (arange 0 (car (shape owner)) 1 'int64) (index (t- (cumsum pieces 0) pieces) (list owner))))
+                     (out (full (list n 34) -1 'int16)) (side (index bytes (list (t+ after 1)))) (black (t= side 98)) (sign (where black -1.0 1.0)))
+                (must! (logical-or black (t= side 119)) line "whose move it is does not say")
+                (index-put! out (list owner place) (to-dtype (masked-select (t+ (t* kinds 64) sq) is) 'int16))
+                (let ((score (t* (decimals bytes (t+ one 1) two line) sign)) (result (decimals bytes (t+ two 1) to line)))
+                  (copy! (narrow out 1 32 1) (unsqueeze (to-dtype (tclamp (tround score) -32767 32767) 'int16) 1))
+                  (copy! (narrow out 1 33 1) (unsqueeze (to-dtype (t+ (tround (t* (where black (t- 1.0 result) result) 2.0)) (t* (to-dtype black 'float64) 256.0)) 'int16) 1))
+                  out)))))))
+    (defun least (a b) (where (t< a b) a b))
+    (defun full-of (n v) (full (list n) v 'int64))
+
+    ;; The numbers in the bytes from..to of each line, such as -12.5.
+    (defun decimals (bytes from to line)
+      (let* ((n (car (shape from))) (size (car (shape bytes))) (inside (narrow (t> (cumsum (index-add (index-add (zeros (list (+ 1 size)) 'int64) 0 from (full-of n 1)) 0 to (full-of n -1)) 0) 0) 0 0 size))
+             (digit (logical-and (t>= bytes 48) (t<= bytes 57))) (point (t= bytes 46)) (ink (t> bytes 32)) (minus (between (t= bytes 45) from to)) (points (between point from to)) (digits (between digit from to))
+             (known (between (logical-or (logical-or digit point) (t= bytes 45)) from to)))
+        (must! (logical-and (logical-and (t= known (between ink from to)) (t> digits 0)) (logical-and (logical-and (t<= minus 1) (t<= points 1)) (t<= digits 15))) line "not a number")
+        (let* ((at (reshape (nonzero (logical-and inside digit)) '(-1))) (rows (searchsorted to at)) (last (index (cumsum digits 0) (list rows))) (power (t- (t- last 1) (arange 0 (car (shape at)) 1 'int64)))
+               (value (bincount rows (t* (t- (to-dtype (index bytes (list at)) 'float64) 48.0) (tpow (full (list 1) 10.0 'float64) (to-dtype power 'float64))) n))
+               ;; Digits after the point, where there is one.
+               (dots (reshape (nonzero (logical-and inside point)) '(-1))) (fraction (if (= 0 (car (shape dots))) (full-of n 0) (let ((r (searchsorted to dots))) (index-put! (full-of n 0) r (between digit dots (index to (list r))))))))
+          (t/ (where (t> minus 0) (t* value -1.0) value) (tpow (full (list 1) 10.0 'float64) (to-dtype fraction 'float64))))))
+
+    ;; Convert `text` to `path`, by way of a .part file; `progress` is called
+    ;; with the positions done so far. How many there were.
+    (defun convert-text! (text path progress)
+      (let ((size (fs:file-size text)) (part (string-append path ".part")))
+        (tensor-to-file (from-list (map char->integer (list #\T #\I #\K #\I #\B #\I #\N #\1)) 'uint8) part)
+        (let loop ((at 0) (lines 0) (done 0))
+          (if (>= at size)
+            (begin (fs:rename-file part path) done)
+            (let* ((n (min bytes-at-once (- size at))) (bytes (reshape (tensor-from-file text at 1 n) '(-1))) (ends (marks bytes 10)) (count (car (shape ends))) (last? (= (+ at n) size)))
+              (when (and (= count 0) (not last?)) (error (string-append text ": a line is too long")))
+              ;; Whole lines only; the last may lack its newline.
+              (let* ((used (if last? n (+ 1 (item (index ends (list (- count 1))))))) (bytes (if last? (cat (list bytes (from-list '(10) 'uint8)) 0) (narrow bytes 0 0 used)))
+                     (r (catch (records-of bytes lines))))
+                (when (and (not (tensor? r)) r) (error (string-append text ": " (error-text r))))
+                (when r (tensor-to-file r part 'append))
+                (let ((done (+ done (if r (car (shape r)) 0)))) (progress done) (loop (+ at used) (+ lines count) done))))))))))

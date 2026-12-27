@@ -1,0 +1,55 @@
+;;; tiki/ui.eta -- UI elements Eta does not have, the same as Maui's: its
+;;; round buttons, plain tables and look. Copied from Maui (src/maui there), so
+;;; the two apps look alike.
+
+(module tiki.ui
+  (import std.core std.collections std.fs std.ui)
+  (export tiki:controls tiki:key tiki:tiles tiki:list tiki:look)
+  (begin
+
+    ;; Each element's folder holds its script and what that loads, and nothing
+    ;; else: pages can fetch anything in it.
+    (defun script (folder file) (fs:path-normalize (fs:path-join (fs:module-source-path 'tiki.ui) ".." folder file)))
+
+    (ui:register-widget! 'tiki/controls (script "controls" "controls.js"))
+    (ui:register-widget! 'tiki/list (script "list" "list.js"))
+    (ui:register-widget! 'tiki/look (script "look" "look.js"))
+
+    ;; Once in the window: adjustments to Eta's own look. Not seen.
+    (defun tiki:look () (ui:node 'tiki/look 'key "look" 'flex 0))
+
+    ;; A row of round buttons, each with its name beside it. `label` says what
+    ;; they are for; `buttons` is a list of (icon name key act [tone]): an icon
+    ;; of controls.js, a key that does the same or #f, what to call, with
+    ;; nothing, when it is pressed, and its tone: "go" for what a page is for;
+    ;; "ask" for what takes something away, which asks once more first; "sure"
+    ;; for the answer to such a question; else quiet.
+    (defun tiki:controls (label buttons . args)
+      (apply ui:node 'tiki/controls 'label label
+        'buttons (map (lambda (b) (append (take 3 b) (list (if (> (length b) 4) (list-ref b 4) "")))) buttons)
+        'on-press (lambda (ev) ((list-ref (list-ref buttons (event-place ev)) 3))) args))
+
+    (defun tiki:key (icon name tone act) (tiki:controls name (list (list icon name #f act tone)) 'flex 0))
+
+    ;; A page of ui:tiles that the user can move and resize. Each page, named
+    ;; by `page`, keeps its own layout in the state `s` while the app runs.
+    (defun tiki:tiles (s page . tiles)
+      (ui:grid 'row-height 76
+        'layout (hash-map-ref (ui:get s 'layouts (hash-map)) page #f)
+        'on-layout (lambda (l) (ui:set! s 'layouts (hash-map-assoc (ui:get s 'layouts (hash-map)) page l)))
+        tiles))
+
+    ;; A plain table. `columns` is a list of (label align), align being "left",
+    ;; "right", "wide" (takes the room there is), "half" (two share it) or
+    ;; "icon" (its cells say "folder" or "file"); `rows` is a list of lists of
+    ;; text. Props: 'title, 'selected (a row's index, or a list of them),
+    ;; 'on-select and 'on-delete (called with the index; a row's trash can asks
+    ;; once more first), 'delete-label (what that does), 'max-height.
+    (defun tiki:list (columns rows . args) (apply ui:node 'tiki/list 'columns columns 'rows rows (with-index args)))
+
+    (defun event-place (ev) (exact (ui:event-ref ev "index" 0)))
+    (defun with-index (args)
+      (if (null? args)
+        '()
+        (let ((key (car args)) (v (cadr args)))
+          (cons key (cons (if (member key '(on-select on-delete)) (lambda (ev) (v (event-place ev))) v) (with-index (cdr (cdr args))))))))))

@@ -1,0 +1,76 @@
+;;; tests/actor/jobs.test.eta -- Jobs run, fail, are skipped and are stopped,
+;;; for real (in WSL on Windows). No job here trains anything.
+
+(module tiki.actor.tests
+  (import std.test std.core std.collections std.actor std.fs std.io std.regex std.time common.core.text domain.places domain.runlog domain.script data.files actor.shell actor.jobs actor.watchers)
+  (begin
+
+    (define dir (fs:path-normalize (fs:path-join (current-directory) ".eta" "fake-jobs")))
+    (defun path (name) (under dir name))
+    (defun remove! (p) (when (file-exists? p) (fs:delete-file p)))
+
+    ;; Messages from the watcher until one satisfies `fits?`, or #f after 30 s.
+    (defun wait-for (fits?)
+      (let ((end (+ (time:monotonic-ms) 30000)))
+        (let loop () (let ((m (receive-after 500))) (cond ((and m (fits? m)) m) ((> (time:monotonic-ms) end) #f) (else (loop)))))))
+    (defun ended? (m) (and (eq? 'log (car m)) (list-ref (list-ref m 3) 5) #t))
+    (defun followed (job f)
+      (let ((w (start-files! (self) (job-path (path "no-nets")) "")))
+        (send w (list 'follow (of job 'id) (of job 'log)))
+        (let ((r (f w))) (send w '(quit)) r)))
+    (defun run-steps (steps) (followed (start-job! dir "test" "A test" steps "/tmp") (lambda (w) (wait-for ended?))))
+    (defun has? (m text) (if (any? (lambda (l) (regex:search text l)) (caddr m)) #t #f))
+
+    (define test-run
+      (make-test "a job runs its steps in order, leaving out what is there"
+        (lambda ()
+          (write-text! (path "there") "x")
+          (let ((m (run-steps (list (make-step '("echo" "it's one")) (make-step '("echo" "two") (list (job-path (path "there")))) (make-step '("bash" "-c" "echo $X") '() '(("X" . "a b")))))))
+            (assert-true m)
+            (assert-equal 0 (list-ref (list-ref m 3) 5))
+            (assert-true (and (has? m "^it's one$") (has? m "there already") (has? m "^a b$")))
+            (assert-false (has? m "^two$"))))))
+
+    (define test-fail
+      (make-test "a job stops at the first step that fails"
+        (lambda ()
+          (let ((m (run-steps (list (make-step '("bash" "-c" "exit 3")) (make-step '("echo" "after"))))))
+            (assert-equal 3 (list-ref (list-ref m 3) 5))
+            (assert-false (has? m "^after$"))))))
+
+    (define test-stop
+      (make-test "a job is stopped, and still says how it ended"
+        (lambda ()
+          (let ((job (start-job! dir "test" "A test" (list (make-step '("sleep" "60")) (make-step '("echo" "after"))) "/tmp")))
+            (followed job
+              (lambda (w)
+                (let ((m (wait-for (lambda (m) (and (eq? 'log (car m)) (= 1 (cadr (list-ref m 3))))))))
+                  (assert-true m)
+                  (signal-job! (car (list-ref m 3)) 0)
+                  (let ((m (wait-for ended?)))
+                    (assert-true m)
+                    (assert-equal 130 (list-ref (list-ref m 3) 5))
+                    (assert-false (has? m "^after$"))))))))))
+
+    (define began "2026-12-26 10:00:00 start (streaming): {'epochs': 3, 'batch_size': 10}\n2026-12-26 10:00:01 epoch 1: started, lr 0.001\n")
+
+    ;; A stand-in for the trainer, which writes a log and ends when interrupted.
+    (define test-after-epoch
+      (make-test "training is stopped once the next epoch starts, not before"
+        (lambda ()
+          (write-text! (path "after.log") began)
+          (let* ((python (list "python3" "-c" "import time,sys\nlog=open(sys.argv[1],'a')\nfor n in (2,):\n  time.sleep(5); log.write(f'2026-12-26 11:00:00 epoch {n}: started, lr 0.001\\n'); log.flush()\ntime.sleep(60)" (job-path (path "after.log"))))
+                 (job (start-job! dir "test" "Trainer" (list (make-step python)) "/tmp"))
+                 (pid (followed job (lambda (w) (let ((m (wait-for (lambda (m) (and (eq? 'log (car m)) (= 1 (cadr (list-ref m 3))))))))
+                                                  (string->number (trim (linux-run (list "pgrep" "-P" (number->string (car (list-ref m 3)))) 10000))))))))
+            (assert-true pid)
+            (let ((stopper (start-job! dir "stop" "Stop after the epoch" (stop-after-steps pid (job-path (path "after.log")) (size-of (path "after.log"))) "/tmp")))
+              (let ((m (followed stopper (lambda (w) (wait-for ended?)))))
+                (assert-true (has? m "^stopped$")))
+              (let ((m (followed job (lambda (w) (wait-for ended?)))))
+                (assert-equal 130 (list-ref (list-ref m 3) 5))
+                (assert-true (regex:search "epoch 2: started" (join-with (read-lines (path "after.log")) "\n")) "the epoch was let finish")))))))
+
+    (make-folders! dir)
+    (define suite (make-group "jobs" (list test-run test-fail test-stop test-after-epoch)))
+    (print-tap (run suite))))

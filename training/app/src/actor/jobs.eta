@@ -1,0 +1,57 @@
+;;; actor/jobs.eta -- Starting and stopping jobs. A job is a bash script that
+;;; outlives the app: it is in a session of its own and writes to its own log,
+;;; so the app can close and find it again by the script's name.
+;;;
+;;; A job is an alist: id, stage, title, script, log, started, ended (ms) and
+;;; exit, the last two #f while it runs.
+
+(module actor.jobs
+  (import std.core std.collections std.process std.time common.core.text domain.places domain.script data.files actor.shell)
+  (export start-job! signal-job! signal-process! stop-after-steps stop-steps wait-steps)
+  (begin
+
+    (defun two (n) (if (< n 10) (string-append "0" (number->string n)) (number->string n)))
+    (defun stamp ()
+      (let ((p (time:local-parts (time:now-ms))))
+        (string-append (number->string (of p 'year)) (two (of p 'month)) (two (of p 'day)) "-" (two (of p 'hour)) (two (of p 'minute)) (two (of p 'second)))))
+
+    (defun free-id (folder id n)
+      (let ((name (if (= n 1) id (string-append id "-" (number->string n))))) (if (file-exists? (under folder (string-append name ".sh"))) (free-id folder id (+ n 1)) name)))
+
+    ;; Start `steps` in the job's folder `where` (a Linux path). On Windows a
+    ;; wsl.exe stays for as long as the job does, which keeps WSL running.
+    (defun start-job! (state stage title steps where)
+      (let* ((folder (under state "jobs")) (made (make-folders! folder)) (id (free-id folder (string-append stage "-" (stamp)) 1))
+             (script (under folder (string-append id ".sh"))) (log (under folder (string-append id ".log"))))
+        (write-text! log "")
+        (write-text! script (job-script steps where (job-path log)))
+        (let* ((argv (linux-argv (list "setsid" "--wait" "bash" (job-path script)))) (h (catch (process:spawn (car argv) (cdr argv) '((stdin . null) (stdout . null) (stderr . null))))))
+          (unless (process:handle? h) (error (string-append "the job could not be started: " (error-text h))))
+          (list (cons 'id id) (cons 'stage stage) (cons 'title title) (cons 'script script) (cons 'log log) (cons 'started (time:now-ms)) (cons 'ended #f) (cons 'exit #f)))))
+
+    ;; Ask first, then insist: the third time it is killed.
+    (define signals '("INT" "TERM" "KILL"))
+    (defun send-signal! (target times)
+      (unless (linux-run (list "kill" "-s" (list-ref signals (min times 2)) "--" target) 10000) (error "it could not be signalled: it may have ended already")))
+    ;; Every process of a job, by the number its log begins with.
+    (defun signal-job! (pid times) (send-signal! (string-append "-" (number->string pid)) times))
+    (defun signal-process! (pid times) (send-signal! (number->string pid) times))
+
+    (defun shell-word (s) (string-append "'" s "'"))
+
+    ;; Interrupt training process `pid` when its log, beyond the first `from`
+    ;; bytes, says that another epoch has started: by then the last one's
+    ;; checkpoint, network and check are written.
+    (defun stop-after-steps (pid log from)
+      (list (make-step (list "bash" "-c"
+        "while kill -0 \"$0\" 2>/dev/null; do if tail -c +\"$2\" \"$1\" | grep -q ' epoch [0-9]*: started'; then kill -s INT \"$0\"; echo stopped; exit 0; fi; sleep 2; done; echo 'it ended by itself'"
+        (number->string pid) log (number->string (+ from 1))))))
+
+    ;; Interrupt a process and wait until it has ended, insisting after a while.
+    (defun stop-steps (pid)
+      (list (make-step (list "bash" "-c"
+        "kill -s INT \"$0\" 2>/dev/null; n=0; while kill -0 \"$0\" 2>/dev/null; do sleep 1; n=$((n+1)); [ $n -eq 60 ] && kill -s TERM \"$0\"; [ $n -eq 90 ] && kill -s KILL \"$0\"; done; echo stopped"
+        (number->string pid)))))
+
+    ;; Wait for a process to end.
+    (defun wait-steps (pid) (list (make-step (list "bash" "-c" "while kill -0 \"$0\" 2>/dev/null; do sleep 5; done" (number->string pid)))))))

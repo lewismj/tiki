@@ -114,7 +114,7 @@ def main():
     console.print(summary)
     log(summary)
 
-    model = TikiNNUE(hidden=args.hidden, factoriser=args.factoriser).to(args.device)
+    model = TikiNNUE(hidden=args.hidden, factoriser=args.factoriser, threats=args.threats).to(args.device)
     optimiser = torch.optim.Adam(model.parameters(), lr=args.lr)
     scheduler = make_scheduler(optimiser, args)
     first_epoch = 1
@@ -133,10 +133,11 @@ def main():
 
     # A new data order when resuming, rather than repeating the first epochs' order.
     stream = TrainingStream(data, args.batch_size, args.device, args.buffer,
-                            np.random.default_rng([args.seed, first_epoch]))
+                            np.random.default_rng([args.seed, first_epoch]), threats=args.threats)
     batches = iter(stream)
     per_epoch = -(-args.epoch_positions // args.batch_size) if args.epoch_positions else stream.passes()
-    validation_batches = ValidationBatches(data, args.batch_size, args.device, args.validation_max, args.seed)
+    validation_batches = ValidationBatches(data, args.batch_size, args.device, args.validation_max, args.seed,
+                                           threats=args.threats)
     message = (f"{per_epoch:,} batches of {args.batch_size:,} per epoch "
                f"({per_epoch * args.batch_size / data.training_count:.2f} passes), "
                f"validating {validation_batches.count:,} positions")

@@ -1,0 +1,34 @@
+;;; ui/jobs.eta -- The Jobs page, everything the app has started; and Folders.
+
+(module ui.jobs
+  (import std.core std.collections std.time std.ui common.core.text tiki.ui ui.session ui.parts ui.help)
+  (export jobs-view folders-view)
+  (begin
+
+    (defun job-row (j)
+      (let ((end (or (of j 'ended) (time:now-ms))))
+        (list (of j 'title) (stamp-text (time:format-iso8601-local (of j 'started))) (duration-text (/ (- end (of j 'started)) 1000.0)) (job-state j))))
+
+    (defun jobs-view (s)
+      (let ((jobs (jobs-now s)) (shown (shown-job s)))
+        (list
+          (messages s)
+          (tiki:tiles s "jobs"
+            (ui:tile 'key "jobs" 'w 5 'h 10 'min-w 3 'min-h 4
+              (ui:panel 'title "Jobs" 'info (help-in "jobs" "jobs")
+                (if (null? jobs)
+                  (ui:text "Nothing has been started from this app yet. Runs started elsewhere are on the Train page." 'muted #t)
+                  (tiki:list '(("Job" "wide") ("Started" "left") ("Took" "right") ("" "left")) (map job-row jobs)
+                    'selected (and shown (place-of (of shown 'id) (map (lambda (j) (of j 'id)) jobs))) 'on-select (lambda (i) (show-job! s (list-ref jobs i))) 'flex 0))))
+            (ui:tile 'key "job" 'w 7 'h 10 'min-w 3 'min-h 4 (job-panel s shown "Output" (help-in "jobs" "job")))))))
+
+    (defun folders-view (s)
+      (list
+        (messages s)
+        (tiki:tiles s "folders"
+          (ui:tile 'key "folders" 'w 6 'h 5 'min-w 3 'min-h 3
+            (ui:panel 'title "Folders" 'info (help-in "settings" "folders")
+              (path-row s "Networks: a folder for each run" (nets-folder s) 'folder '() #f (lambda (p) (set-nets! s p)))
+              (ui:kv (list (cons "Training scripts" (scripts-folder s)) (cons "Settings, scripts and logs of jobs" (ui:get s 'folder))
+                       (cons "Runs found" (number->string (length (all-runs s))))
+                       (cons "Jobs run in" (if (string=? "" (ui:get s 'distro)) "This machine" (string-append "WSL, " (ui:get s 'distro)))))))))))))

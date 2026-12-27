@@ -1,0 +1,30 @@
+;;; domain/months.eta -- "2025-11:2026-02 2026-06" as a list of months.
+
+(module domain.months
+  (import std.core std.collections std.regex common.core.text)
+  (export expand-months next-month)
+  (begin
+
+    (defun month-text (year month) (string-append (number->string year) (if (< month 10) "-0" "-") (number->string month)))
+
+    (defun month-parts (s part)
+      (let ((m (regex:search "^(\\d{4})-(0[1-9]|1[0-2])$" s)))
+        (unless m (error (string-append "Months: \"" part "\" is not YYYY-MM or YYYY-MM:YYYY-MM")))
+        (cons (string->number (regex-match-group m 1)) (string->number (regex:replace "^0" (regex-match-group m 2) "")))))
+
+    (defun next-month (month)
+      (let ((p (month-parts month month))) (if (= 12 (cdr p)) (month-text (+ 1 (car p)) 1) (month-text (car p) (+ 1 (cdr p))))))
+
+    ;; Each month once, in the order first named.
+    (defun expand-months (spec)
+      (let loop ((parts (split-words (regex:replace "," spec " "))) (acc '()))
+        (if (null? parts)
+          (reverse acc)
+          (let* ((part (car parts)) (m (regex:search "^([^:]*)(?::(.*))?$" part))
+                 (first (or (regex-match-group m 1) "")) (last (or (regex-match-group m 2) first)))
+            (month-parts first part)
+            (month-parts last part)
+            (when (string<? last first) (error (string-append "Months: \"" part "\" ends before it starts")))
+            (loop (cdr parts)
+              (let add ((month first) (acc acc))
+                (let ((acc (if (member month acc) acc (cons month acc)))) (if (string=? month last) acc (add (next-month month) acc)))))))))))

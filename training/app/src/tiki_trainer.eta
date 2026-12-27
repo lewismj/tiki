@@ -1,0 +1,24 @@
+;;; tiki_trainer.eta -- Trains a network: the program that the app's training
+;;; jobs run, a process of its own that goes on when the app is closed.
+;;;
+;;;   etai src/tiki_trainer.eta -- --data F:/data --out F:/nets/v12 --epochs 80 ...
+;;;
+;;; Its options are train_streaming.py's (trainer/arguments.eta), and so are its
+;;; log, its checkpoints and its networks.
+
+(module tiki_trainer
+  (import std.core std.fs std.io std.os common.core.text domain.places trainer.arguments trainer.run)
+  (begin
+    ;; Beside the app: training/reference/.
+    (define reference (job-path (fs:path-normalize (fs:path-join (fs:module-source-path 'tiki_trainer) ".." ".." ".." "reference" "stockfish-1m.txt"))))
+
+    ;; Never code 1, which is how a stopped Windows program ends when WSL
+    ;; started it (ui/session.eta).
+    (defun fail (code text) (write-string (string-append "tiki_trainer: " text)) (newline) (os:exit code))
+
+    (defun main ()
+      (let ((args (catch (parse-arguments (command-line-arguments) (list (cons "reference" reference))))))
+        (unless (and (pair? args) (pair? (car args))) (fail 2 (error-text args)))
+        (let ((r (catch (begin (run-training args) 'done))))
+          (unless (eq? r 'done) (fail 3 (error-text r)))
+          (os:exit 0))))))

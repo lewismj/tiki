@@ -1,0 +1,80 @@
+;;; trainer/arguments.eta -- The trainer's options, the same as those of
+;;; train_streaming.py, and as its log has them: a Python dict, which is how
+;;; every run's log begins (domain/literal.eta reads it).
+
+(module trainer.arguments
+  (import std.core std.collections std.regex common.core.text)
+  (export parse-arguments arg arguments->literal)
+  (begin
+
+    ;; (name kind default), in the order they are logged. 'many takes every
+    ;; word up to the next option, 'shares two words each time it is given.
+    (define options
+      '(("data" many ()) ("share" shares ()) ("out" text "nets") ("epochs" whole 20) ("epoch_positions" whole 0) ("batch_size" whole 16384) ("hidden" whole 768)
+        ("factoriser" flag #f) ("threats" flag #f) ("buffer" whole 8000000) ("lr" real 0.001) ("lr_schedule" text "step") ("lr_drop" whole 10) ("lr_min" real 0.00001)
+        ("wdl" real 0.3) ("loss_power" real 2.0) ("validation" real 0.02) ("validation_max" whole 2000000) ("workers" whole 4) ("reference" text "") ("reference_compare" text #f)
+        ("resume" text #f) ("init" text #f) ("device" text #f) ("seed" whole 1)))
+
+    (defun arg (args name) (cdr (assoc name args)))
+    (defun flagged (name) (string-append "--" (regex:replace "_" name "-")))
+    (defun fail (option text) (error (string-append option ": " text)))
+    (defun option? (word) (starts-with? word "--"))
+
+    ;; An alist of every option by its name; `defaults` are used in place of
+    ;; the ones above.
+    (defun parse-arguments (words defaults)
+      (let loop ((words (apart words)) (given '()))
+        (if (null? words)
+          (checked (map (lambda (o)
+                          (let ((hit (assoc (car o) given)) (other (assoc (car o) defaults)))
+                            (cons (car o) (cond (hit (if (eq? 'shares (cadr o)) (reverse (cdr hit)) (cdr hit))) (other (cdr other)) (else (caddr o))))))
+                     options))
+          (let* ((word (car words)) (o (let find ((os options)) (cond ((null? os) (fail word "there is no such option")) ((string=? word (flagged (car (car os)))) (car os)) (else (find (cdr os))))))
+                 (name (car o)) (kind (cadr o)) (rest (cdr words)) (put (lambda (v rest) (loop rest (cons (cons name v) (filter (lambda (g) (not (string=? name (car g)))) given))))))
+            (case kind
+              ((flag) (put #t rest))
+              ((many) (let take-all ((rest rest) (out '())) (if (or (null? rest) (option? (car rest))) (if (null? out) (fail word "a value is missing") (put (reverse out) rest)) (take-all (cdr rest) (cons (car rest) out)))))
+              ((shares)
+               (when (or (null? rest) (null? (cdr rest))) (fail word "a file and a fraction are needed"))
+               (put (cons (list (car rest) (cadr rest)) (let ((hit (assoc name given))) (if hit (cdr hit) '()))) (cdr (cdr rest))))
+              (else
+               (when (null? rest) (fail word "a value is missing"))
+               (put (typed word kind (car rest)) (cdr rest))))))))
+
+    ;; --name=value as two words.
+    (defun apart (words)
+      (apply append (map (lambda (w) (let ((m (regex:search "^(--[a-z-]+)=(.*)$" w))) (if m (list (regex-match-group m 1) (or (regex-match-group m 2) "")) (list w)))) words)))
+
+    (defun typed (option kind word)
+      (case kind
+        ((text) word)
+        ((whole) (if (regex:search "^[0-9]+$" word) (string->number word) (fail option (string-append "'" word "' is not a whole number"))))
+        (else (let ((x (number-of word))) (if x (* 1.0 x) (fail option (string-append "'" word "' is not a number")))))))
+
+    (defun checked (args)
+      (let ((a (lambda (name) (arg args name))) (need (lambda (ok option text) (unless ok (fail option text)))))
+        (need (pair? (a "data")) "--data" "is needed")
+        (for-each (lambda (name) (need (> (a name) 0) (flagged name) "must be at least 1")) '("epochs" "batch_size" "buffer" "lr_drop" "workers"))
+        (need (and (>= (a "hidden") 256) (= 0 (modulo (a "hidden") 2))) "--hidden" "must be even, and at least 256")
+        (need (member (a "lr_schedule") '("step" "cosine")) "--lr-schedule" "is step or cosine")
+        (need (and (>= (a "validation") 0) (< (a "validation") 1)) "--validation" "must be from 0 to below 1")
+        (need (and (>= (a "wdl") 0) (<= (a "wdl") 1)) "--wdl" "must be from 0 to 1")
+        (need (>= (a "loss_power") 1) "--loss-power" "must be at least 1")
+        (need (not (and (a "resume") (a "init"))) "--init" "cannot be given with --resume")
+        (need (or (not (a "reference_compare")) (not (string=? "" (a "reference")))) "--reference-compare" "needs --reference")
+        (for-each
+          (lambda (s)
+            (need (regex:search "[.]bin$" (car s)) "--share" (string-append "'" (car s) "' is not a .bin file"))
+            (need (number-of (cadr s)) "--share" (string-append "'" (cadr s) "' is not a number")))
+          (a "share"))
+        args))
+
+    ;; --- as a Python literal -------------------------------------------
+
+    (defun arguments->literal (args)
+      (string-append "{" (join-with (map (lambda (a) (string-append (literal (car a)) ": " (if (and (null? (cdr a))) "[]" (literal (cdr a))))) args) ", ") "}"))
+    (defun literal (v)
+      (cond ((string? v) (string-append "'" (regex:replace "(['\\\\])" v "\\$1") "'"))
+        ((boolean? v) (if v "True" "None"))
+        ((pair? v) (string-append "[" (join-with (map literal v) ", ") "]"))
+        (else (number->string v))))))

@@ -1,0 +1,522 @@
+;;; ui/session.eta -- What the app knows, and what it can do: the form of a new
+;;; run, the runs and jobs, and the machine. The watchers (actor/watchers.eta)
+;;; tell it what has changed.
+
+(module ui.session
+  (import std.core std.collections std.actor std.fs std.os std.regex std.time std.ui common.core.text domain.places domain.runlog domain.options domain.script
+    domain.stages domain.tidy data.files actor.shell actor.jobs actor.tracer actor.watchers)
+  (export session-state start-session! session-tick! end-session! handle! go-to-page! guarded! say!
+    form-ref form-set! use-settings! fine-tune! edit-resume! restart-run! checkpoint-epochs restart-epoch nets-folder set-nets! scripts-folder here measured
+    set-ref set-set! stage-of choose-stage! start-stage!
+    all-runs listed-runs cleared-runs clear-runs! clear-old! bring-back! choosing? choose-runs! tick! ticked-runs trim-runs! delete-runs!
+    runs-read? find-run shown-run show-run! live? live-runs starting-job run-status run-pid gpu-of
+    problems-now warnings-now plan-now train-argv start-training! stop-run! stop-after! stopper-of cancel-stop! run-job
+    jobs-now job-running? job-progress job-lines job-state stop-job! forget-job! show-job! shown-job
+    compared compare! uncompare! month-table refresh-months! look-now!)
+  (begin
+
+    (define app-root (fs:path-normalize (fs:path-join (fs:module-source-path 'ui.session) ".." ".." "..")))
+    ;; The training folder, which this app is in: here, and as the jobs name it.
+    (define training (fs:path-normalize (fs:path-join app-root "..")))
+
+    (define message-ms 12000)
+    (define trace-ms 1000)
+    (define keep-jobs 60)
+    (define most-compared 6)
+
+    ;; `folder` is where the app keeps its state.
+    (defun session-state (folder)
+      (ui:state 'folder folder 'page "home" 'layouts (hash-map) 'problem #f 'notice #f 'message-ends 0 'picker #f
+        'form (new-form) 'form-tab "run" 'form-given #f 'command #f 'scripts (job-path training) 'trainer #f 'nets "/mnt/f/tiki/nets" 'distro ""
+        'settings (new-settings) 'stage (hash-map "data" "prepare" "networks" "average")
+        ;; runs: path -> a run (domain/runlog.eta); run: the path of the one
+        ;; shown, or #f for the one training, or the newest.
+        'runs (hash-map) 'runs-read #f 'run #f 'epoch #f 'check-set "all"
+        ;; cleared: domain/tidy.eta; ticked: the paths of the runs chosen to
+        ;; clear or delete, or #f when not choosing.
+        'cleared (hash-map) 'show-cleared #f 'ticked #f
+        ;; What is compared: (path . colour), a run's colour staying its own.
+        'compare '() 'band 0
+        ;; jobs: newest first; logs: id -> (lines progress); pressed: how often
+        ;; each was told to stop, by a job's id or a run's path.
+        'jobs '() 'logs (hash-map) 'job #f 'pressed (hash-map)
+        'machine #f 'measured (hash-map) 'asked (hash-map) 'listed (hash-map)
+        'files-actor #f 'machine-actor #f 'unsaved #f
+        'trace #f 'trace-at 0 'trace-view "timeline"))
+
+    ;; --- what is kept --------------------------------------------------
+
+    (defun keys->json (h keys) (foldl (lambda (out k) (hash-map-assoc out (symbol->string k) (->json (hash-map-ref h k)))) (hash-map) keys))
+    ;; `h` with what was saved in place of its own values, if of the same kind.
+    (defun json->keys (h saved keys)
+      (foldl
+        (lambda (h k)
+          (let ((v (json-> (hash-map-ref saved (symbol->string k) #f))) (now (hash-map-ref h k)))
+            (cond ((and (string? now) (string? v)) (hash-map-assoc h k v))
+              ((and (boolean? now) (boolean? v)) (hash-map-assoc h k v))
+              ((and (eq? k 'shares) (list? v)) (hash-map-assoc h k (map (lambda (p) (cons (car p) (cadr p))) (filter (lambda (p) (and (pair? p) (= 2 (length p)))) v))))
+              ((and (eq? k 'data) (list? v)) (hash-map-assoc h k (filter string? v)))
+              (else h))))
+        h keys))
+
+    (define job-keys '(id stage title out script log started ended exit))
+    (defun job->json (j) (map (lambda (k) (or (of j k) "")) job-keys))
+    (defun json->job (row) (map2 (lambda (k v) (cons k (if (equal? v "") #f v))) job-keys row))
+
+    (defun changed! (s) (unless (ui:get s 'unsaved) (ui:set! s 'unsaved (time:monotonic-ms))))
+    (defun save! (s)
+      (ui:set! s 'unsaved #f)
+      (let ((r (catch (begin
+                 (save-state! (ui:get s 'folder)
+                   (hash-map "nets" (nets-folder s) "form" (keys->json (ui:get s 'form) form-keys) "settings" (keys->json (ui:get s 'settings) (map car stage-fields))
+                     "jobs" (->json (map job->json (ui:get s 'jobs)))
+                     "cleared" (->json (map (lambda (p) (list p (hash-map-ref (ui:get s 'cleared) p))) (hash-map-keys (ui:get s 'cleared))))))
+                 'ok))))
+        (unless (eq? r 'ok) (say! s 'problem (string-append "Your settings could not be saved: " (error-text r))))))
+
+    (defun restore! (s)
+      (let* ((saved (load-state (ui:get s 'folder))) (form (hash-map-ref saved "form" #f)) (settings (hash-map-ref saved "settings" #f)) (jobs (json-> (hash-map-ref saved "jobs" #f))) (cleared (json-> (hash-map-ref saved "cleared" #f))))
+        (when (pair? cleared) (ui:set! s 'cleared (foldl (lambda (h c) (if (and (pair? c) (= 2 (length c))) (hash-map-assoc h (car c) (cadr c)) h)) (hash-map) cleared)))
+        (when (string? (hash-map-ref saved "nets" #f)) (ui:set! s 'nets (hash-map-ref saved "nets")))
+        (when (hash-map? form) (ui:set! s 'form (json->keys (new-form) form form-keys)) (ui:set! s 'form-given #t))
+        (when (hash-map? settings) (ui:set! s 'settings (json->keys (new-settings) settings (map car stage-fields))))
+        (when (pair? jobs) (ui:set! s 'jobs (map json->job (filter (lambda (r) (and (pair? r) (= (length r) (length job-keys)))) jobs))))))
+
+    ;; --- start and end -------------------------------------------------
+
+    (defun start-session! (s)
+      (restore! s)
+      (start-tracer!)
+      (ui:set! s 'distro (default-distro))
+      (ui:set! s 'files-actor (start-files! (self) (nets-folder s) (ui:get s 'distro)))
+      (ui:set! s 'machine-actor (start-machine! (self) (nets-folder s)))
+      (for-each (lambda (j) (follow! s j)) (filter job-running? (ui:get s 'jobs)))
+      (unless (null? (ui:get s 'jobs)) (follow! s (car (ui:get s 'jobs)))))
+
+    (defun tell-files! (s m) (when (ui:get s 'files-actor) (send (ui:get s 'files-actor) m)))
+    (defun follow! (s j) (tell-files! s (list 'unfollow (of j 'id))) (tell-files! s (list 'follow (of j 'id) (of j 'log))))
+
+    (defun end-session! (s)
+      (when (ui:get s 'unsaved) (save! s))
+      (tell-files! s '(quit))
+      (when (ui:get s 'machine-actor) (send (ui:get s 'machine-actor) '(quit)))
+      (stop-tracer!))
+
+    (defun session-tick! (s)
+      (let ((now (time:monotonic-ms)))
+        (when (and (or (ui:get s 'problem) (ui:get s 'notice)) (> now (ui:get s 'message-ends))) (clear-messages! s))
+        (when (and (ui:get s 'unsaved) (> (- now (ui:get s 'unsaved)) 1000)) (save! s))
+        (when (and (string=? "compute" (ui:get s 'page)) (> (- now (ui:get s 'trace-at)) trace-ms))
+          (ui:set! s 'trace-at now)
+          (tracer-name! (self) "Page")
+          (tracer-window))
+        (let loop ((n 0))
+          (let ((m (receive-after 0)))
+            (when m
+              ;; An error here would stop the ticks for good.
+              (let ((r (catch (begin (handle! s m) 'ok)))) (unless (eq? r 'ok) (say! s 'problem (error-text r))))
+              (when (< n 400) (loop (+ n 1))))))
+        (measure-form! s)))
+
+    (defun handle! (s m)
+      (when (pair? m)
+        (case (car m)
+          ((run) (ui:update! s 'runs (lambda (h) (hash-map-assoc h (of (cadr m) 'path) (cadr m)))))
+          ((run-gone) (ui:update! s 'runs (lambda (h) (hash-map-dissoc h (cadr m)))))
+          ((runs-read) (ui:set! s 'runs-read #t) (first-form! s))
+          ((log) (ui:update! s 'logs (lambda (h) (hash-map-assoc h (cadr m) (cdr (cdr m))))) (log-read! s (cadr m) (list-ref m 3)))
+          ((measured) (ui:update! s 'measured (lambda (h) (hash-map-assoc h (cadr m) (caddr m)))))
+          ((listed) (ui:update! s 'listed (lambda (h) (hash-map-assoc h (cadr m) (or (caddr m) '())))))
+          ((machine) (ui:set! s 'machine (cadr m)) (find-lost-jobs! s))
+          ((trace) (ui:set! s 'trace (cdr m)))
+          (else #f))))
+
+    ;; --- messages and pages --------------------------------------------
+
+    ;; `key` is 'problem or 'notice.
+    (defun say! (s key text) (ui:set! s key text) (ui:set! s 'message-ends (+ (time:monotonic-ms) message-ms)))
+    (defun clear-messages! (s) (for-each (lambda (key) (when (ui:get s key) (ui:set! s key #f))) '(problem notice)))
+    ;; Run `thunk`; if it fails, show why.
+    (defun guarded! (s thunk)
+      (clear-messages! s)
+      (let ((r (catch (cons 'ok (thunk))))) (if (and (pair? r) (eq? (car r) 'ok)) (cdr r) (begin (say! s 'problem (error-text r)) #f))))
+
+    (defun go-to-page! (s page)
+      (unless (equal? page (ui:get s 'page)) (clear-messages! s) (ui:set! s 'picker #f) (ui:set! s 'page page))
+      (when (string=? page "data") (refresh-months! s)))
+
+    ;; --- folders and files ---------------------------------------------
+
+    ;; Where the trainer and its tools are, as the jobs name it.
+    (defun scripts-folder (s) (ui:get s 'scripts))
+    (defun nets-folder (s) (ui:get s 'nets))
+    (defun set-nets! (s path)
+      (ui:set! s 'nets path)
+      (ui:set! s 'runs (hash-map))
+      (ui:set! s 'runs-read #f)
+      (ui:set! s 'run #f)
+      (ui:set! s 'compare '())
+      (ui:set! s 'ticked #f)
+      (tell-files! s (list 'nets path))
+      (when (ui:get s 'machine-actor) (send (ui:get s 'machine-actor) (list 'nets path)))
+      (changed! s))
+    ;; A job's path as this machine opens it.
+    (defun here (s path) (here-path path (windows?) (ui:get s 'distro)))
+
+    ;; Ask for the sizes of what the form names, once each.
+    (defun measure-form! (s)
+      (let ((form (ui:get s 'form)) (asked (ui:get s 'asked)))
+        (for-each
+          (lambda (p)
+            (unless (or (string=? p "") (hash-map-ref (ui:get s 'asked) p #f))
+              (ui:update! s 'asked (lambda (h) (hash-map-assoc h p #t)))
+              (tell-files! s (list 'measure p))))
+          (append (hash-map-ref form 'data) (map car (hash-map-ref form 'shares)) (list (hash-map-ref form 'checkpoint) (hash-map-ref form 'reference-compare))))))
+    (defun forget-sizes! (s) (ui:set! s 'asked (hash-map)))
+    (defun measured (s path) (hash-map-ref (ui:get s 'measured) path #f))
+
+    ;; --- the form ------------------------------------------------------
+
+    (defun form-ref (s key) (hash-map-ref (ui:get s 'form) key))
+    (defun form-set! (s key v) (ui:update! s 'form (lambda (f) (hash-map-assoc f key v))) (ui:set! s 'form-given #t) (changed! s))
+    (defun form-fill! (s . fields)
+      (let loop ((f fields)) (when (pair? f) (form-set! s (car f) (cadr f)) (loop (cdr (cdr f)))))
+      (forget-sizes! s))
+
+    ;; The first time, the settings of the newest run that trained from
+    ;; scratch, or of the newest.
+    (defun first-form! (s)
+      (unless (ui:get s 'form-given)
+        (let* ((runs (filter (lambda (r) (of r 'config)) (all-runs s))) (full (filter (lambda (r) (not (and (of r 'origin) (eq? 'init (car (of r 'origin)))))) runs)))
+          (when (pair? runs) (ui:set! s 'form (config->form (new-form) (of (car (if (pair? full) full runs)) 'config))) (forget-sizes! s)))))
+
+    (defun config-needed (run) (or (of run 'config) (error (string-append (of run 'name) "'s log does not say how it was trained"))))
+    (defun fill-from! (s config) (ui:set! s 'form (config->form (ui:get s 'form) config)) (form-fill! s 'name "" 'start "new" 'checkpoint ""))
+    (defun use-settings! (s run)
+      (guarded! s (lambda () (fill-from! s (config-needed run)) (say! s 'notice (string-append "The form has the settings of " (of run 'name) ". Give the new run a name.")))))
+
+    ;; The path of a run's checkpoint of an epoch, or of its last.
+    (defun checkpoint-of (run epoch) (under (of run 'path) (string-append "tiki-" (number->string epoch) ".pt")))
+    ;; The epochs with a checkpoint, newest first.
+    (defun checkpoint-epochs (run) (reverse (map car (filter cadr (or (of run 'files-of) '())))))
+    (defun last-checkpoint (run) (let ((there (checkpoint-epochs run))) (and (pair? there) (car there))))
+    ;; The one a restart begins from: that chosen in the list, or the last.
+    (defun restart-epoch (s run) (let ((there (checkpoint-epochs run))) (if (member (ui:get s 'epoch) there) (ui:get s 'epoch) (last-checkpoint run))))
+    (defun checkpoint-needed (run epoch)
+      (let ((n (if (member epoch (checkpoint-epochs run)) epoch (last-checkpoint run))))
+        (checkpoint-of run (or n (error (string-append (of run 'name) " has no checkpoint yet"))))))
+
+    ;; The settings of the last fine-tune, or usual ones, on a run's
+    ;; checkpoint and with that network's shape.
+    (defun fine-tune! (s run epoch)
+      (guarded! s
+        (lambda ()
+          (let* ((config (config-needed run)) (path (checkpoint-needed run epoch))
+                 (tunes (filter (lambda (r) (and (of r 'config) (pair? (of r 'origin)) (eq? 'init (car (of r 'origin))))) (all-runs s))))
+            (fill-from! s (if (pair? tunes) (of (car tunes) 'config) config))
+            (when (null? tunes) (form-fill! s 'epochs "10" 'epoch-positions "30M" 'lr "0.0001" 'lr-min "1e-6"))
+            (form-fill! s 'start "init" 'checkpoint path 'hidden (number->string (or (config-of run "hidden") 768)) 'factoriser (config-of run "factoriser") 'threats (config-of run "threats"))
+            (ui:set! s 'form-tab "run")
+            (say! s 'notice (string-append "Fine-tuning " (short path) (if (pair? tunes) (string-append ", with the settings of " (of (car tunes) 'name)) "") ". Give the new run a name."))))))
+
+    (defun short (path) (string-append (base-name (parent-of path)) "/" (base-name path)))
+
+    ;; Put a run in the form to carry on with other settings.
+    (defun edit-resume! (s run epoch)
+      (guarded! s
+        (lambda ()
+          (let ((path (checkpoint-needed run epoch)))
+            (fill-from! s (config-needed run))
+            (form-fill! s 'name (of run 'name) 'start "resume" 'checkpoint path)
+            (ui:set! s 'form-tab "run")
+            (say! s 'notice (string-append "Ready to carry on from " (short path) ": change what you want, stop the run if it is training, and press Start."))))))
+
+    (defun problems-now (s) (form-problems (ui:get s 'form) (nets-folder s) (all-runs s) (ui:get s 'measured)))
+    (defun warnings-now (s) (form-warnings (ui:get s 'form) (nets-folder s) (all-runs s)))
+    (defun plan-now (s) (form-plan (ui:get s 'form) (nets-folder s) (all-runs s) (ui:get s 'measured)))
+
+    ;; --- runs ----------------------------------------------------------
+
+    ;; Newest first.
+    (defun all-runs (s)
+      (let ((runs (ui:get s 'runs))) (sort (lambda (a b) (string>? (or (of a 'changed) "") (or (of b 'changed) ""))) (map (lambda (k) (hash-map-ref runs k)) (hash-map-keys runs)))))
+    (defun runs-read? (s) (ui:get s 'runs-read))
+    (defun find-run (s path) (hash-map-ref (ui:get s 'runs) path #f))
+
+    ;; The process training into a folder, by its name: a --out may be
+    ;; relative.
+    (defun pid-of-folder (s path) (let ((hit (filter (lambda (p) (and (cdr p) (string=? (base-name (cdr p)) (base-name path)))) (training-processes (ui:get s 'machine))))) (and (pair? hit) (car (car hit)))))
+    (defun run-pid (s run) (pid-of-folder s (of run 'path)))
+    (defun live? (s run) (if (run-pid s run) #t #f))
+    (defun look-now! (s) (send (ui:get s 'machine-actor) '(look)))
+    (defun live-runs (s) (filter (lambda (r) (live? s r)) (all-runs s)))
+    (defun gpu-of (s) (let ((gpus (of (or (ui:get s 'machine) '()) 'gpus))) (and (pair? gpus) (car gpus))))
+
+    ;; The path of the run on show: chosen, else training, else the newest.
+    (defun shown-run (s)
+      (or (ui:get s 'run) (let ((live (live-runs s)) (runs (listed-runs s))) (cond ((pair? live) (of (car live) 'path)) ((pair? runs) (of (car runs) 'path)) (else #f)))))
+    (defun show-run! (s path) (ui:set! s 'run path) (ui:set! s 'epoch #f))
+
+    (defun run-status (s run)
+      (cond ((live? s run) "Training") ((starting-job s (of run 'path)) "Starting") ((of run 'finished) "Finished") ((not (of (or (ui:get s 'machine) '()) 'answered)) "\x2026;") ((of run 'epoch) "Stopped") (else "Not started")))
+
+    ;; --- tidying the runs ----------------------------------------------
+
+    (defun busy? (s run) (or (live? s run) (if (starting-job s (of run 'path)) #t #f)))
+    (defun cleared-runs (s) (let ((cleared (ui:get s 'cleared))) (filter (lambda (r) (and (cleared? cleared r) (not (busy? s r)))) (all-runs s))))
+    ;; What the lists show: all but the cleared, or those too.
+    (defun listed-runs (s) (if (ui:get s 'show-cleared) (all-runs s) (let ((gone (map (lambda (r) (of r 'path)) (cleared-runs s)))) (filter (lambda (r) (not (member (of r 'path) gone))) (all-runs s)))))
+
+    (defun choosing? (s) (if (ui:get s 'ticked) #t #f))
+    (defun choose-runs! (s on) (ui:set! s 'ticked (if on (list #f) #f)))
+    ;; The list begins with a #f, so that having chosen none is not #f.
+    (defun tick! (s path) (ui:update! s 'ticked (lambda (ps) (if (member path ps) (filter (lambda (p) (not (equal? p path))) ps) (append ps (list path))))))
+    (defun ticked-runs (s) (let ((ps (or (ui:get s 'ticked) '()))) (filter (lambda (r) (member (of r 'path) ps)) (listed-runs s))))
+
+    (defun runs-text (n) (string-append (number->string n) (if (= n 1) " run" " runs")))
+    ;; Off the lists; no file is touched. One that is training stays.
+    (defun clear-runs! (s runs)
+      (guarded! s
+        (lambda ()
+          (let ((runs (filter (lambda (r) (not (busy? s r))) runs)))
+            (when (null? runs) (error "there is nothing to clear: a run that is training stays"))
+            (ui:update! s 'cleared (lambda (h) (foldl (lambda (h r) (hash-map-assoc h (of r 'path) (or (of r 'changed) ""))) h runs)))
+            (forget-shown! s runs)
+            (say! s 'notice (string-append (runs-text (length runs)) " cleared from the lists. No files were touched."))))))
+    (defun clear-old! (s) (clear-runs! s (listed-runs s)))
+    (defun bring-back! (s runs)
+      (ui:update! s 'cleared (lambda (h) (foldl (lambda (h r) (hash-map-dissoc h (of r 'path))) h runs)))
+      (choose-runs! s #f)
+      (changed! s))
+    ;; They are not on show or compared any more.
+    (defun forget-shown! (s runs)
+      (for-each (lambda (r) (uncompare! s (of r 'path)) (when (equal? (ui:get s 'run) (of r 'path)) (show-run! s #f))) runs)
+      (choose-runs! s #f)
+      (changed! s))
+
+    ;; Why a run's files must stay, or #f. A trainer that was started outside
+    ;; WSL is not seen among the processes, but its log is still being written.
+    (define quiet-ms 900000)
+    (defun must-stay (s run)
+      (let ((job (run-job s (of run 'path))) (written (catch (fs:file-modification-time (here s (under (of run 'path) "train.log"))))))
+        (cond ((busy? s run) "is training")
+          ((not (string=? (parent-of (of run 'path)) (bare-folder (nets-folder s)))) "is not in the networks folder")
+          ((and (not (of run 'finished)) (not (and job (not (job-running? job)))) (number? written) (< (- (time:now-ms) written) quiet-ms))
+           "was still writing its log less than 15 minutes ago")
+          (else #f))))
+    (defun bare-folder (path) (parent-of (under path "x")))
+    (defun check-stay! (s runs)
+      (when (null? runs) (error "choose the runs first"))
+      (unless (of (or (ui:get s 'machine) '()) 'answered) (error "it is not known yet what is training: try again in a moment"))
+      (for-each (lambda (r) (let ((why (must-stay s r))) (when why (error (string-append (of r 'name) " " why ": nothing was deleted"))))) runs))
+
+    ;; Delete files of a run by their names; the bytes that frees.
+    (defun delete-files! (s run names)
+      (foldl (lambda (n name) (let* ((p (here s (under (of run 'path) name))) (size (or (size-of p) 0))) (fs:delete-file p) (+ n size))) 0 names))
+    (defun freed! (s what bytes) (forget-sizes! s) (look-now! s) (say! s 'notice (string-append what " deleted: " (size-text bytes) " freed.")))
+
+    ;; Delete the checkpoints and networks of all but the last epoch, but those
+    ;; that other runs need.
+    (defun trim-runs! (s runs)
+      (guarded! s
+        (lambda ()
+          (check-stay! s runs)
+          (let* ((all (all-runs s)) (lists (map (lambda (r) (cons r (map car (older-files r all)))) runs)) (n (foldl (lambda (n l) (+ n (length (cdr l)))) 0 lists)))
+            (when (= n 0) (error "they have no older files to delete"))
+            (let ((bytes (foldl (lambda (n l) (+ n (delete-files! s (car l) (cdr l)))) 0 lists)))
+              (choose-runs! s #f)
+              (freed! s (string-append (number->string n) " older files") bytes))))))
+
+    ;; Delete runs with all their files. The log goes last: until then a run
+    ;; that could not be deleted whole is still in the list.
+    (defun delete-runs! (s runs)
+      (guarded! s
+        (lambda ()
+          (check-stay! s runs)
+          (let ((bytes (foldl
+                         (lambda (n r)
+                           (let* ((folder (here s (of r 'path))) (files (filter (lambda (f) (and (not (folder? (under folder f))) (not (string=? f "train.log")))) (or (names-in folder) '())))
+                                  (size (delete-files! s r (append files '("train.log")))))
+                             (remove-empty-folder! folder)
+                             (ui:update! s 'runs (lambda (h) (hash-map-dissoc h (of r 'path))))
+                             (ui:update! s 'cleared (lambda (h) (hash-map-dissoc h (of r 'path))))
+                             (+ n size)))
+                         0 runs)))
+            (forget-shown! s runs)
+            (freed! s (runs-text (length runs)) bytes)))))
+
+    ;; --- jobs ----------------------------------------------------------
+
+    (defun jobs-now (s) (ui:get s 'jobs))
+    (defun job-running? (j) (not (of j 'ended)))
+    (defun job-progress (s j) (let ((l (hash-map-ref (ui:get s 'logs) (of j 'id) #f))) (if l (cadr l) (new-progress))))
+    (defun job-lines (s j) (let ((l (hash-map-ref (ui:get s 'logs) (of j 'id) #f))) (if l (car l) '())))
+    (defun job-state (j)
+      (cond ((job-running? j) "Running") ((equal? 0 (of j 'exit)) "Done") ((equal? -1 (of j 'exit)) "Ended early") ;; Our own kill takes the job's script too, which then has no exit
+        ;; to tell; so this was someone else's, as a rule the kernel's.
+        ((equal? 137 (of j 'exit)) "Killed") ((member (of j 'exit) '(130 143)) "Stopped") (else "Failed")))
+    (defun update-job! (s id f) (ui:update! s 'jobs (lambda (js) (map (lambda (j) (if (equal? id (of j 'id)) (f j) j)) js))) (changed! s))
+
+    (defun log-read! (s id p)
+      (let ((exit (list-ref p 5)) (hit (filter (lambda (j) (and (equal? id (of j 'id)) (job-running? j))) (ui:get s 'jobs))))
+        (when (and exit (pair? hit)) (end-job! s id (if (stopped? (car hit) exit (job-lines s (car hit))) 130 exit)))))
+
+    ;; The trainer that was told to stop ends with code 1 on Windows, not a
+    ;; signal's; its own failures have others, and one to start leaves an error.
+    (defun stopped? (j exit lines)
+      (and (= exit 1) (string=? "train" (of j 'stage)) (not (any? (lambda (l) (regex:search "[Ee]rror" l)) lines))))
+
+    (defun end-job! (s id exit)
+      (update-job! s id (lambda (j) (map (lambda (x) (case (car x) ((ended) (cons 'ended (time:now-ms))) ((exit) (cons 'exit exit)) (else x))) j)))
+      (forget-sizes! s)
+      (refresh-months! s))
+
+    ;; A job that is gone without a last line was killed, or the machine was
+    ;; turned off.
+    (defun find-lost-jobs! (s)
+      (let ((m (ui:get s 'machine)))
+        (when (of m 'answered)
+          (for-each
+            (lambda (j)
+              (when (and (> (- (time:now-ms) (of j 'started)) 20000) (not (any? (lambda (p) (regex:search (string-append "/" (regex:quote (of j 'id)) "[.]sh") (cdr p))) (of m 'processes))))
+                (end-job! s (of j 'id) -1)))
+            (filter job-running? (ui:get s 'jobs))))))
+
+    (defun begin-job! (s stage title out steps)
+      (let ((job (cons (cons 'out out) (start-job! (ui:get s 'folder) stage title steps (scripts-folder s)))))
+        (ui:update! s 'jobs (lambda (js) (let ((js (cons job js))) (take (min keep-jobs (length js)) js))))
+        (follow! s job)
+        (changed! s)
+        job))
+
+    (defun pressed (s key) (hash-map-ref (ui:get s 'pressed) key 0))
+    (defun press! (s key) (ui:update! s 'pressed (lambda (h) (hash-map-assoc h key (+ 1 (pressed s key))))))
+
+    ;; Interrupt it; pressed again, terminate it; and again, kill it.
+    (defun stop-job! (s j)
+      (guarded! s
+        (lambda ()
+          (let ((pid (car (job-progress s j))))
+            (unless pid (error "the job is still starting"))
+            (signal-job! pid (pressed s (of j 'id)))
+            (press! s (of j 'id))))))
+
+    (defun forget-job! (s j)
+      (guarded! s
+        (lambda ()
+          (when (job-running? j) (error "the job is still running"))
+          (tell-files! s (list 'unfollow (of j 'id)))
+          (for-each (lambda (k) (when (file-exists? (of j k)) (fs:delete-file (of j k)))) '(script log))
+          (ui:update! s 'jobs (lambda (js) (filter (lambda (x) (not (equal? (of x 'id) (of j 'id)))) js)))
+          (changed! s))))
+
+    (defun show-job! (s j) (ui:set! s 'job (of j 'id)) (unless (hash-map-ref (ui:get s 'logs) (of j 'id) #f) (follow! s j)))
+    (defun shown-job (s)
+      (let ((hit (filter (lambda (j) (equal? (ui:get s 'job) (of j 'id))) (ui:get s 'jobs)))) (cond ((pair? hit) (car hit)) ((pair? (ui:get s 'jobs)) (car (ui:get s 'jobs))) (else #f))))
+
+    ;; --- training ------------------------------------------------------
+
+    ;; Our own job that trains into a folder, the newest, or #f.
+    (defun run-job (s path) (let ((hit (filter (lambda (j) (and (string=? "train" (of j 'stage)) (equal? path (of j 'out)))) (ui:get s 'jobs)))) (and (pair? hit) (car hit))))
+
+    ;; The command that trains what a form says. 'trainer is what runs in place
+    ;; of the app's own, in the tests.
+    (defun train-argv (s form) (append (or (ui:get s 'trainer) (trainer-argv (under app-root "src"))) (form-argv form (nets-folder s))))
+
+    ;; Start the run of the form; `after` waits for whatever trains now, and
+    ;; for the runs waiting already.
+    (defun start-training! (s after)
+      (guarded! s
+        (lambda ()
+          (let ((out (form-out (ui:get s 'form) (nets-folder s))))
+            (when (pid-of-folder s out) (error (string-append (base-name out) " is training already")))
+            (launch! s (ui:get s 'form) '() after)))))
+
+    ;; Start the run of `form` after `first`, steps of its job. The run's own
+    ;; process, if it has one, is not waited for: `first` stops it.
+    (defun launch! (s form first after)
+      (let ((problems (form-problems form (nets-folder s) (all-runs s) (ui:get s 'measured))) (out (form-out form (nets-folder s))))
+        (when (pair? problems) (error (car problems)))
+        (when (starting-job s out) (error (string-append (base-name out) " is starting or waiting already")))
+        (let* ((own (pid-of-folder s out))
+               (ours (filter (lambda (j) (and (job-running? j) (string=? "train" (of j 'stage)) (not (equal? out (of j 'out))))) (ui:get s 'jobs)))
+               (pids (if after
+                       (append (filter (lambda (p) (not (equal? p own))) (map car (training-processes (ui:get s 'machine))))
+                         (map (lambda (j) (or (car (job-progress s j)) (error "a run is still starting: try again in a moment"))) ours))
+                       '())))
+          (begin-job! s "train" (base-name out) out
+            (append first (apply append (map wait-steps pids)) (list (make-step (train-argv s form)))))
+          (show-run! s out)
+          (say! s 'notice (string-append (base-name out) (if (pair? pids) " starts when what is training has ended." " is starting."))))))
+
+    ;; Our job for a run that is not training yet: it waits, or has just begun.
+    (defun starting-job (s path) (let ((j (run-job s path))) (and j (job-running? j) (not (pid-of-folder s path)) j)))
+
+    ;; Carry on with a run from its checkpoint of `epoch`, with the settings in
+    ;; its log. If it is training it is stopped first; the epochs after that
+    ;; one are trained again and written over.
+    (defun restart-run! (s run epoch after)
+      (guarded! s
+        (lambda ()
+          (let ((path (checkpoint-needed run epoch)) (pid (run-pid s run)))
+            (launch! s (hash-map-assoc (hash-map-assoc (hash-map-assoc (config->form (new-form) (config-needed run)) 'name (of run 'name)) 'start "resume") 'checkpoint path)
+              (if pid (stop-steps pid) '()) after)))))
+
+    (defun stop-run! (s path)
+      (guarded! s
+        (lambda ()
+          (let ((job (run-job s path)) (pid (pid-of-folder s path)))
+            (cond ((and job (job-running? job)) (let ((group (car (job-progress s job)))) (unless group (error "it is still starting")) (signal-job! group (pressed s path))))
+              (pid (signal-process! pid (pressed s path)))
+              (else (error "it is not training")))
+            (press! s path)
+            (say! s 'notice "It was told to stop. What it had trained since the last checkpoint is lost.")))))
+
+    ;; The job that is waiting to stop a run after its epoch, or #f.
+    (defun stopper-of (s path) (let ((hit (filter (lambda (j) (and (string=? "stop" (of j 'stage)) (equal? path (of j 'out)) (job-running? j))) (ui:get s 'jobs)))) (and (pair? hit) (car hit))))
+    (defun stop-after! (s run)
+      (guarded! s
+        (lambda ()
+          (let ((pid (or (run-pid s run) (error "it is not training"))) (log (under (of run 'path) "train.log")))
+            (when (stopper-of s (of run 'path)) (error "it stops after this epoch already"))
+            (begin-job! s "stop" (string-append "Stop " (of run 'name) " after its epoch") (of run 'path)
+              (stop-after-steps pid log (or (size-of (here s log)) (of run 'size))))
+            (say! s 'notice "It stops once this epoch is trained and checked. You can close the app.")))))
+    (defun cancel-stop! (s path) (let ((j (stopper-of s path))) (when j (stop-job! s j))))
+
+    ;; --- comparing -----------------------------------------------------
+
+    ;; ((run . colour) ...) still there, in the order they were added.
+    (defun compared (s) (filter car (map (lambda (c) (cons (find-run s (car c)) (cdr c))) (ui:get s 'compare))))
+    (defun compare! (s path)
+      (let ((now (ui:get s 'compare)))
+        (cond ((assoc path now) #f)
+          ((>= (length now) most-compared) (say! s 'problem (string-append "At most " (number->string most-compared) " runs at once: take one out first")))
+          (else (ui:set! s 'compare (append now (list (cons path (let free ((i 0)) (if (any? (lambda (c) (= i (cdr c))) now) (free (+ i 1)) i))))))))))
+    (defun uncompare! (s path) (ui:update! s 'compare (lambda (cs) (filter (lambda (c) (not (equal? path (car c)))) cs))))
+
+    ;; --- the other jobs ------------------------------------------------
+
+    (defun set-ref (s key) (hash-map-ref (ui:get s 'settings) key))
+    (defun set-set! (s key v)
+      (ui:update! s 'settings (lambda (h) (hash-map-assoc h key v)))
+      (when (assq key month-folders) (refresh-months! s))
+      (changed! s))
+    (defun stage-of (s page) (find-stage (hash-map-ref (ui:get s 'stage) page)))
+    (defun choose-stage! (s page name) (ui:update! s 'stage (lambda (h) (hash-map-assoc h page name))))
+
+    (defun start-stage! (s st)
+      (guarded! s
+        (lambda ()
+          (let ((same (filter (lambda (j) (and (job-running? j) (string=? (of j 'stage) (stage-name st)))) (ui:get s 'jobs))))
+            (when (pair? same) (error (string-append (stage-title st) " is running already"))))
+          (let* ((exists? (lambda (p) (file-exists? (if (starts-with? p "/") (here s p) (under (here s (scripts-folder s)) p))))) (steps (stage-steps st (ui:get s 'settings) exists?)))
+            (show-job! s (begin-job! s (stage-name st) (stage-title st) #f steps))
+            (say! s 'notice (string-append (stage-title st) " has started: " (number->string (length steps)) (if (= 1 (length steps)) " step." " steps.")))))))
+
+    (defun refresh-months! (s) (for-each (lambda (f) (tell-files! s (list 'list (set-ref s (car f))))) month-folders))
+    ;; ((month there? ...) ...), newest first: a flag for each of month-folders.
+    (defun month-table (s)
+      (let* ((columns (map (lambda (f) (month-files f (hash-map-ref (ui:get s 'listed) (set-ref s (car f)) '()))) month-folders))
+             (months (hash-map-keys (foldl (lambda (h m) (hash-map-assoc h m #t)) (hash-map) (apply append columns)))))
+        (map (lambda (m) (cons m (map (lambda (c) (if (member m c) #t #f)) columns))) (sort string>? months))))))

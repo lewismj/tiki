@@ -1,0 +1,18 @@
+[package]
+name = "tiki-training"
+version = "0.1.0"
+license = "GPL-3.0"
+description = "Set up, run and watch the training of tiki's networks."
+
+[compatibility]
+# 0.6.2: std.torch has what the trainer needs (src/trainer/).
+eta = ">=0.6.2, <0.7"
+
+[bin]
+main = "tiki_training"
+
+[dependencies]
+
+# The code is src/ (entry point src/tiki_training.eta), in layers: common/, domain/
+# (pure: no files, processes or actors), data/, actor/, ui/. trainer/ is the
+# training itself, a program of its own (src/tiki_trainer.eta) that jobs run.

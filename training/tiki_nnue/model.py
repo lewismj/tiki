@@ -32,6 +32,13 @@ their difference. The own layers start at zero, so every bucket starts as the sh
 second and output layers all start the same. l1_weights() / l1_biases() add the two, and that is all the
 engine sees.
 
+With threats=True (network format version 11), a second input set adds its rows into part of the same
+accumulator: threats.py's 59,808 threat features (an attacking piece and the piece it attacks), at most 240
+active. A threat row is THREAT_WIDTH (256) wide, added to the accumulator's first THREAT_WIDTH / 2 pairs (values
+0..127 and their partners hidden / 2 .. hidden / 2 + 127, threat_columns): the engine's cost is a row's width per
+changed threat, and these pairs keep most of what full-width rows gave. Their rows start at zero, so a threat
+network made from a version 9 checkpoint (--init) starts out as that network. They're clipped to THREAT_CLIP, int8
+at QA in the file.
 With factoriser=True, each feature's row is the sum of its own row and a row shared by the same piece
 on the same square in every king bucket (704 shared rows), the same idea for the feature transformer.
 feature_weights() adds the two.
@@ -42,6 +49,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from .features import INPUTS, KING_BUCKETS, OUTPUT_BUCKETS, PIECE_SQUARES, SCALE
+from .threats import THREAT_INPUTS
 
 HIDDEN = 768    # Feature transformer width per perspective.
 L1 = 16         # First hidden layer width, per bucket.
@@ -66,6 +74,15 @@ FT_CLIP = 1.98
 # int16 (at QW = 64 only +-127, and their rounding was then the largest quantisation error, about 4 cp sd of
 # eval).
 L1_CLIP = 127 / QW
+# Threat rows are int8 at QA: at most 240 of them active, 240 * 127 fits int16 (threats.py).
+THREAT_CLIP = 127 / QA
+THREAT_WIDTH = 256  # A threat row's width: it feeds the accumulator's first THREAT_WIDTH / 2 pairs.
+
+
+def threat_columns(hidden):
+    """The accumulator values a threat row adds to, in its order: pairs 0 .. THREAT_WIDTH / 2 - 1, both halves."""
+    pairs = torch.arange(THREAT_WIDTH // 2)
+    return torch.cat([pairs, pairs + hidden // 2])
 OUT_CLIP = 127 / 64
 
 
@@ -88,7 +105,7 @@ def activations(x):
 
 class TikiNNUE(nn.Module):
 
-    def __init__(self, hidden=HIDDEN, factoriser=False):
+    def __init__(self, hidden=HIDDEN, factoriser=False, threats=False):
         super().__init__()
         self.hidden = hidden
         self.ft = nn.EmbeddingBag(INPUTS, hidden, mode="sum")
@@ -123,11 +140,32 @@ class TikiNNUE(nn.Module):
         if self.factor is not None:
             nn.init.zeros_(self.factor.weight)
 
+        # Threat rows, zero to start with (made last for the same reason).
+        self.threat = nn.EmbeddingBag(THREAT_INPUTS, THREAT_WIDTH, mode="sum") if threats else None
+        if self.threat is not None:
+            nn.init.zeros_(self.threat.weight)
+            self.register_buffer("threat_columns", threat_columns(hidden), persistent=False)
+
     @property
     def factorised(self):
         return self.factor is not None
 
-    def accumulators(self, stm_indices, stm_offsets, nstm_indices, nstm_offsets):
+    @property
+    def threats(self):
+        return self.threat is not None
+
+    def accumulators(self, stm_indices, stm_offsets, nstm_indices, nstm_offsets, threats=None):
+        """Both perspectives' accumulators. 'threats' is (stm indices, stm offsets, nstm indices, nstm offsets) of
+        the threat features, needed when the model has them."""
+        us, them = self.piece_accumulators(stm_indices, stm_offsets, nstm_indices, nstm_offsets)
+        if self.threat is not None:
+            if threats is None:
+                raise ValueError("a threat model needs the batch's threat features (batch_tensors(threats=True))")
+            us = us.index_add(1, self.threat_columns, self.threat(threats[0], threats[1]))
+            them = them.index_add(1, self.threat_columns, self.threat(threats[2], threats[3]))
+        return us, them
+
+    def piece_accumulators(self, stm_indices, stm_offsets, nstm_indices, nstm_offsets):
         if self.factor is None:
             us = self.ft(stm_indices, stm_offsets) + self.ft_bias
             them = self.ft(nstm_indices, nstm_offsets) + self.ft_bias
@@ -139,10 +177,10 @@ class TikiNNUE(nn.Module):
             them = F.embedding_bag(nstm_indices, weights, nstm_offsets, mode="sum") + self.ft_bias
         return us, them
 
-    def forward(self, stm_indices, stm_offsets, nstm_indices, nstm_offsets, bucket):
-        """Inputs as for nn.EmbeddingBag (flat indices, start offset per sample) and each sample's
-        output bucket. Returns eval / SCALE."""
-        us, them = self.accumulators(stm_indices, stm_offsets, nstm_indices, nstm_offsets)
+    def forward(self, stm_indices, stm_offsets, nstm_indices, nstm_offsets, bucket, threats=None):
+        """Inputs as for nn.EmbeddingBag (flat indices, start offset per sample), each sample's output bucket,
+        and with threats the threat features likewise (accumulators). Returns eval / SCALE."""
+        us, them = self.accumulators(stm_indices, stm_offsets, nstm_indices, nstm_offsets, threats)
         a = torch.cat([pairwise(us), pairwise(them)], dim=1)                # [batch, hidden]
         bucket = bucket.long()
         # Every bucket's first hidden layer at once (one matrix product), then each sample's own.
@@ -184,6 +222,8 @@ class TikiNNUE(nn.Module):
             own = self.ft.weight.view(KING_BUCKETS, PIECE_SQUARES, self.hidden)
             own.copy_((own + shared).clamp_(-FT_CLIP, FT_CLIP) - shared)
         self.ft_bias.clamp_(-FT_CLIP, FT_CLIP)
+        if self.threat is not None:
+            self.threat.weight.clamp_(-THREAT_CLIP, THREAT_CLIP)
         shared = self.l1_shared.weight.clamp_(-L1_CLIP, L1_CLIP)
         own = self.l1.weight.view(OUTPUT_BUCKETS, L1, self.hidden)
         own.copy_((own + shared).clamp_(-L1_CLIP, L1_CLIP) - shared)

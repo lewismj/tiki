@@ -1,0 +1,163 @@
+;;; tests/trainer/trainer.test.eta -- The trainer against what train_streaming.py
+;;; and NumPy give (numbers written down here), and a whole small run: trained,
+;;; resumed and fine-tuned, on the GPU if there is one.
+
+(module tiki.trainer.tests
+  (import std.test std.core std.collections std.fs std.math std.random std.regex std.torch common.core.text domain.literal domain.runlog data.files
+    trainer.numpy trainer.arguments trainer.records trainer.features trainer.network trainer.loader trainer.positions trainer.export trainer.reference trainer.checkpoint trainer.run)
+  (begin
+
+    (set-default-device! "cpu")
+    (define dir (fs:path-normalize (fs:path-join (current-directory) ".eta" "fake-trainer")))
+    (defun path (name) (under dir name))
+    (defun fresh! (name) (make-folders! (path name)) (for-each (lambda (n) (fs:delete-file (under (path name) n))) (fs:list-directory (path name))))
+    (make-folders! dir)
+    ;; Lists of numbers, as tensors: `equal?` cannot take very long lists.
+    (defun same? (a b) (tequal? (from-list a 'int64) (from-list b 'int64)))
+    (defun fails? (thunk text) (let ((r (catch (begin (thunk) 'fine)))) (and (not (eq? r 'fine)) (regex:search text (error-text r)) #t)))
+
+    ;; Positions to train on: the reference ones, the score as it is and a
+    ;; result that follows it, repeated.
+    (defun write-positions! (name times)
+      (let ((lines (map (lambda (l) (let* ((f (regex:split "\\|" l)) (score (number-of (vector-ref f 1)))) (string-append (trim (vector-ref f 0)) " | " (trim (vector-ref f 1)) " | " (cond ((> score 100) "1") ((< score -100) "0") (else "0.5")) "\n")))
+                     (filter (lambda (l) (not (regex:search "^#" l))) (read-lines "../reference/stockfish-1m.txt")))))
+        (write-text! (path name) (join-with (map (lambda (i) (join-with lines "")) (iota times)) ""))
+        (* times (length lines))))
+
+    (define test-numpy
+      (make-test "NumPy's generator draws what NumPy does"
+        (lambda ()
+          (let ((seed (list 1 (crc32 "fishtest-2025-06.bin"))))
+            (assert-equal 4092621567 (cadr seed))
+            (assert-equal '(92817631 2684108894 823021422 3205877804) (let ((r (numpy-rng seed))) (map (lambda (i) (next-uint32! r)) (iota 4))))
+            (assert-equal '(2 18 52 60 73) (numpy-choose (numpy-rng seed) 100 5))
+            (assert-equal '(2160 19161 25149 36293 52951 62491 74640) (numpy-choose (numpy-rng seed) 100000 7))
+            (assert-equal 22903248 (foldl + 0 (numpy-choose (numpy-rng seed) 30000 1500))))
+          (assert-equal '(8 11 4 7 5 0 1 9 2 10 6 3) (numpy-permutation (numpy-rng '(1)) 12)))))
+
+    (define test-arguments
+      (make-test "the options are read, checked, and logged as Python has them"
+        (lambda ()
+          (let* ((args (parse-arguments '("--data" "/a" "/b it's" "--share" "/s.bin" "0.25" "--epochs=3" "--lr" "1e-3" "--lr-min" "1e-05" "--threats" "--wdl" "0") '(("reference" . "/r.txt")))) (config (read-literal (arguments->literal args))))
+            (assert-equal '("/a" "/b it's") (arg args "data"))
+            (assert-equal '(("/s.bin" "0.25")) (arg args "share"))
+            (assert-equal '(3 0.001 1e-05 0.0 #t #f 16384 "/r.txt") (map (lambda (k) (arg args k)) '("epochs" "lr" "lr_min" "wdl" "threats" "factoriser" "batch_size" "reference")))
+            (assert-equal (map (lambda (k) (arg args k)) '("data" "epochs" "lr" "threats")) (map (lambda (k) (assoc-ref k config)) '("data" "epochs" "lr" "threats"))))
+          (let ((bad? (lambda (words text) (fails? (lambda () (parse-arguments words '())) text))))
+            (assert-true (bad? '("--epochs" "3") "--data: is needed"))
+            (assert-true (bad? '("--data" "/a" "--epoch" "3") "no such option"))
+            (assert-true (bad? '("--data" "/a" "--epochs" "x") "not a whole number"))
+            (assert-true (bad? '("--data" "/a" "--loss-power" "0.5") "at least 1"))
+            (assert-true (bad? '("--data" "/a" "--resume" "x" "--init" "y") "cannot be given"))
+            (assert-true (bad? '("--data" "/a" "--share" "/s.txt" "0.1") "not a .bin"))))))
+
+    (define test-text
+      (make-test "text becomes the records that the text says"
+        (lambda ()
+          (write-text! (path "t.txt") "8/8/8/8/8/4k3/8/K7 w - - 0 1 | -12.5 | 1\r\n\n4k2q/8/8/8/8/8/8/R3K3 b - - 0 1 | 40000 | 1.0\n8/8/8/8/8/4k3/8/K7 b - - 0 1 | 7 | 0.5")
+          (assert-equal 3 (convert-text! (path "t.txt") (path "t.bin") (lambda (n) n)))
+          (assert-equal 3 (count-records (path "t.bin")))
+          (let* ((words (view-dtype (tensor-from-file (path "t.bin") start-of-file 3 record-bytes) 'int16)) (row (lambda (i) (to-list (index words (list i))))) (pieces (lambda (ns) (append ns (map (lambda (i) -1) (iota (- 32 (length ns))))))))
+            (assert-equal (append (pieces (list (+ (* 11 64) 44) (+ (* 5 64) 56))) '(-12 2)) (row 0))
+            ;; For the side to move: the score turned round, and black's bit.
+            (assert-equal (append (pieces (list (+ (* 11 64) 4) (+ (* 10 64) 7) (+ (* 3 64) 56) (+ (* 5 64) 60))) (list -32767 256)) (row 1))
+            (assert-equal '(-7 257) (drop 32 (row 2))))
+          (for-each
+            (lambda (bad)
+              (write-text! (path "bad.txt") (string-append "8/8/8/8/8/4k3/8/K7 w - - 0 1 | 5 | 1\n" (car bad) "\n"))
+              (assert-true (fails? (lambda () (convert-text! (path "bad.txt") (path "bad.bin") (lambda (n) n))) (string-append "line 2: " (cadr bad))) (car bad)))
+            '(("8/8/8/8/8/4k3/8/K6 w - - 0 1 | 5 | 1" "not a position") ("8/8/8/8/8/4x3/8/K7 w - - 0 1 | 5 | 1" "not a position") ("8/8/8/8/8/4k3/8/K7 w - - 0 1 | five | 1" "not a number")
+              ("8/8/8/8/8/4k3/8/K7 w - - 0 1 | 5" "expected") ("8/8/8/8/8/4k3/8/K7 x - - 0 1 | 5 | 1" "whose move"))))))
+
+    (define test-split
+      (make-test "every position is trained on once a pass or held out, and shares are kept"
+        (lambda ()
+          ;; A file whose positions are numbered in their score and result.
+          (let* ((n 30000) (make! (lambda (name first) (let ((w (zeros (list n record-words) 'int32))) (copy! (narrow w 1 16 1) (unsqueeze (arange first (+ first n) 1 'int32) 1)) (tensor-to-file (from-list (map char->integer (list #\T #\I #\K #\I #\B #\I #\N #\1)) 'uint8) (path name)) (tensor-to-file w (path name) 'append))))
+                 (same-path (lambda (p) p)))
+            (make! "a.bin" 0)
+            (make! "b.bin" n)
+            (let* ((data (make-data (list (path "a.bin") (path "b.bin")) same-path 0.1 1 '())) (all (data-training-count data)) (rows (loader-ids data 7000 1000 all)) (held (ids-of (validation-reader data (data-validation data) 1000))))
+              (assert-equal 60000 (+ all (data-validation-count data)))
+              (assert-true (same? (iota 60000) (sort < (append rows held))))
+              (assert-false (same? rows (sort < rows)) "shuffled")
+              ;; b.bin's are the same whatever else there is.
+              (assert-true (same? (filter (lambda (i) (>= i n)) held) (ids-of (let ((only (make-data (list (path "b.bin")) same-path 0.1 1 '()))) (validation-reader only (data-validation only) 1000)))))
+              (assert-equal 2500 (length (ids-of (validation-reader data (validation-ranges data 2500 1) 1000)))))
+            ;; Over many passes: a third of b.bin's ranges in each, and every
+            ;; range as often the first.
+            (let* ((data (make-data (list (path "a.bin") (path "b.bin")) same-path 0.1 1 (list (cons (path "b.bin") 0.25)))) (g (random:new 6)) (passes (map (lambda (i) (pass-order data g)) (iota 2000)))
+                   (size (lambda (ranges) (foldl (lambda (n r) (+ n (range-size r))) 0 ranges))) (of-file (lambda (file ranges) (filter (lambda (r) (= file (car r))) ranges)))
+                   (all (foldl (lambda (n p) (+ n (size p))) 0 passes)) (shared (foldl (lambda (n p) (+ n (size (of-file 1 p)))) 0 passes)) (firsts (of-file 0 (map car passes))) (ranges (of-file 0 (range-list (data-training data)))))
+              (assert-approx-equal 0.25 (/ shared (* 1.0 all)) 0.01)
+              (assert-approx-equal (data-pass-count data) (/ all 2000.0) (* 0.02 (data-pass-count data)))
+              (for-each (lambda (r) (assert-approx-equal (/ 1.0 (length ranges)) (/ (length (filter (lambda (f) (equal? f r)) firsts)) (* 1.0 (length firsts))) 0.04)) ranges))))))
+    (defun ids (rows) (to-list (contiguous (index rows '(all 16)))))
+    (defun ids-of (read!) (let loop ((out '())) (let ((rows (read!))) (if rows (loop (append (ids rows) out)) (sort < out)))))
+    ;; The first `n` positions or so of a loader.
+    (defun loader-ids (data buffer batch n)
+      (let ((l (start-loader data buffer batch 5))) (let loop ((left n) (out '())) (if (<= left 0) (apply append out) (let ((rows (ids (next-rows! l)))) (loop (- left (length rows)) (cons rows out)))))))
+
+    ;; --- the network ---------------------------------------------------
+
+    (define tables (make-tables "cpu"))
+    (defun inputs-of (fens)
+      (let ((ps (map (lambda (f) (fen-pieces f 65535)) fens))) (position-inputs tables (reshape (from-list (apply append (map car ps)) 'int64) (list (length ps) 32)) (from-list (map cdr ps) 'int64) #t)))
+
+    (define two-positions '("r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3" "8/5k2/3q4/8/2N5/1P6/K7/8 b - - 0 1"))
+
+    (define test-features
+      (make-test "a position's features are the engine's"
+        (lambda ()
+          ;; From tiki_nnue's features.py and threats.py.
+          (let* ((b (inputs-of two-positions)) (lists (lambda (bags) (map to-list bags))))
+            (assert-equal '(31 2) (to-list (in-bucket b)))
+            (assert-equal '((22279 22149 22404 22467 22146 22017 22272 21903 21902 21901 21900 21898 21897 21896 22037 21915 21859 21994 21879 21878 21877 21876 21874 21873 21872 22271 22014 22141 22396 22523 22138 22264 18994 18860 18525 18390 18959) (0 32)) (lists (in-pieces b)))
+            (assert-equal '((22271 22141 22396 22523 22138 22009 22264 21879 21878 21877 21876 21874 21873 21872 21997 21859 21915 22034 21903 21902 21901 21900 21898 21897 21896 22279 22022 22149 22404 22467 22146 22272 17549 17491 17058 16937 17584) (0 32)) (lists (in-other-pieces b)))
+            (assert-equal '((27209 28999 14148 14147 52620 55528 52621 14126 27111 28000 515 512 7154 5813 5814 2583 907 906 72 17240 18143 1005 7937 7936 32072 34990 32073 33524 7915 17142 18936 5532 529) (0 31)) (lists (in-threats b)))
+            (assert-equal '((17240 19038 7937 7936 32072 34990 32073 7915 17142 18039 81 78 2276 931 928 4113 5789 5788 506 27209 28104 5733 14148 14147 52620 55528 52621 54078 14126 27111 28897 3875 58) (0 31)) (lists (in-other-threats b)))))))
+
+    (define test-export
+      (make-test "a network's file says what the network does, within rounding"
+        (lambda ()
+          (for-each
+            (lambda (threats)
+              (let* ((net (new-network 256 #t threats 3 "cpu")) (g (random:new 4)) (file (path "x.nnue")))
+                (when threats (with-no-grad (lambda () (copy! (network-param net 'threat.weight) (t* (randn (list threat-inputs threat-width) 'float32 g) 0.05)))))
+                (clip-network! net)
+                (export-network! net file)
+                (let* ((b (inputs-of two-positions)) (exact (to-list (t* (with-no-grad (lambda () (evaluate net (network-constants net "cpu") b))) score-scale))) (whole (to-list (evaluate-exported (read-exported file "cpu") b))))
+                  (for-each (lambda (d) (assert-true (< (abs d) 6) (number->string d))) (map2 - exact whole)))))
+            '(#t #f))
+          (write-text! (path "bad.nnue") "not a network, but long enough to look at")
+          (assert-true (fails? (lambda () (read-exported (path "bad.nnue") "cpu")) "not a tiki network")))))
+
+    (define test-run
+      (make-test "a run is trained, resumed and fine-tuned, and its log reads back"
+        (lambda ()
+          (for-each fresh! '("run" "tune"))
+          (write-positions! "data.txt" 4)
+          (when (file-exists? (path "data.bin")) (fs:delete-file (path "data.bin")))
+          (let* ((go! (lambda (words) (run-training (parse-arguments (append (list "--data" (path "data.txt") "--epoch-positions" "20000" "--batch-size" "4096" "--hidden" "256" "--buffer" "9000" "--factoriser" "--validation" "0.1" "--wdl" "0.1") words) (list (cons "reference" "../reference/stockfish-1m.txt"))))))
+                 (log (lambda (name) (read-runlog (read-lines (path (string-append name "/train.log")))))) (cosine '("--lr-schedule" "cosine" "--lr-min" "1e-5")))
+            (go! (append (list "--out" (path "run") "--epochs" "2") cosine))
+            (let ((run (log "run")))
+              (assert-equal '(2 #t 5) (list (run-last-epoch run) (if (of run 'finished) #t #f) (of run 'batches)))
+              (assert-true (< (caddr (car (of run 'epochs))) (caddr (cadr (of run 'epochs)))) "the validation loss goes down")
+              (assert-equal 2 (length (of run 'checks)))
+              (assert-equal 4 (length (run-metric (cdr (car (of run 'checks))) "fishtest" 'rank))))
+            (let ((c (read-checkpoint (path "run/tiki-2.pt")))) (assert-equal 2 (hash-map-ref c "epoch")) (assert-equal 11 (length (hash-map-keys (hash-map-ref c "model")))))
+            ;; Epoch 2 again: the same schedule, from where epoch 1 ended.
+            (go! (append (list "--out" (path "run") "--epochs" "2" "--resume" (path "run/tiki-1.pt")) cosine))
+            (let ((run (log "run"))) (assert-equal '(resume 2) (list (car (of run 'origin)) (run-last-epoch run))) (assert-approx-equal 1e-05 (of run 'lr) 1e-9))
+            (assert-true (fails? (lambda () (go! (list "--out" (path "run") "--epochs" "3" "--resume" (path "run/tiki-1.pt")))) "other --lr-schedule"))
+            (assert-true (fails? (lambda () (go! (append (list "--out" (path "run") "--epochs" "3" "--threats" "--resume" (path "run/tiki-1.pt")) cosine))) "without --threats"))
+            ;; Threat rows are added by fine-tuning, and compared with the first.
+            (go! (list "--out" (path "tune") "--epochs" "1" "--threats" "--lr" "1e-4" "--loss-power" "2.2" "--init" (path "run/tiki-2.pt") "--reference-compare" (path "run/tiki-2.nnue")))
+            (let ((run (log "tune")))
+              (assert-equal 'init (car (of run 'origin)))
+              (assert-true (list-ref (car (of run (quote epochs))) 3) "the squared error is given beside another power")
+              (assert-true (pair? (run-metric (of run 'compare) "all" 'rank))))
+            (assert-true (every? (lambda (n) (not (regex:search "part$" n))) (append (fs:list-directory (path "run")) (fs:list-directory (path "tune")))))))))
+
+    (print-tap (run (make-group "trainer" (list test-numpy test-arguments test-text test-split test-features test-export test-run))))))

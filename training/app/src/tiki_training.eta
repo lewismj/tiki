@@ -1,0 +1,12 @@
+;;; tiki_training.eta -- Tiki Training: set up, run and watch the training of tiki's
+;;; networks.
+;;;
+;;;   eta run        opens the app (ETA_UI=window: its own window)
+;;;
+;;; Its settings and the logs of its jobs are in ~/.config/tiki-training, or
+;;; the folder TIKI_TRAINING_DIR names.
+
+(module tiki_training
+  (import std.core data.files ui.shell)
+  (begin
+    (defun main () (run-app (state-folder)))))

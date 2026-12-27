@@ -5,7 +5,9 @@ nonzero_groups). Input k of a perspective is the pairwise product of accumulator
 and the order of the pairs is arbitrary: permuting them (the feature transformer's columns k and k + hidden / 2
 together, and the first layer's and skip units' weights of input k in both perspectives' halves) gives exactly
 the same evaluation. This finds an order that puts pairs which are rarely nonzero, or nonzero together, in the
-same group, measured on positions from training data, and writes the reordered network:
+same group, measured on positions from training data, and writes the reordered network. With threat features the
+first THREAT_WIDTH / 2 pairs are the ones the threat rows add to, so those are reordered among themselves and the
+rest among themselves (the threat rows' columns follow them):
 
     python permute_net.py tiki-150.nnue tiki-150-perm.nnue --data /mnt/f/fishtest-data/fishtest-2026-11.bin ...
 
@@ -24,6 +26,8 @@ from tiki_nnue import binary
 from tiki_nnue.binary import PAD
 from tiki_nnue.export import hidden_inputs, read_network, write_network
 from tiki_nnue.features import active_features
+from tiki_nnue.model import THREAT_WIDTH, threat_columns
+from tiki_nnue.threats import threat_features
 
 GROUP = 4
 
@@ -48,6 +52,9 @@ def active_pairs(network, records):
         pieces = [(int(v) >> 6, int(v) & 63) for v in record["pieces"] if v != PAD]
         for perspective in (0, 1):
             accumulator = bias + weights[active_features(pieces, perspective)].astype(np.int64).sum(axis=0)
+            if "threat_weights" in network:
+                accumulator[threat_columns(len(accumulator)).numpy()] += network["threat_weights"][
+                    threat_features(pieces, perspective)].astype(np.int64).sum(axis=0)
             rows.append(hidden_inputs(accumulator) != 0)
     return np.array(rows)
 
@@ -90,6 +97,10 @@ def permuted(network, order):
     out = dict(network)
     out["ft_weights"] = network["ft_weights"][:, columns]
     out["ft_bias"] = network["ft_bias"][columns]
+    if "threat_weights" in network:
+        threat_pairs = order[:THREAT_WIDTH // 2]
+        assert threat_pairs.max() < THREAT_WIDTH // 2, "threat pairs stay among the first THREAT_WIDTH / 2"
+        out["threat_weights"] = network["threat_weights"][:, np.concatenate([threat_pairs, threat_pairs + len(threat_pairs)])]
     out["l1_weights"] = network["l1_weights"][:, :, columns]
     out["skip_weights"] = network["skip_weights"][:, :, columns]
     return out
@@ -97,7 +108,7 @@ def permuted(network, order):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("network", help="exported network (.nnue, version 9)")
+    parser.add_argument("network", help="exported network (.nnue, version 9 or 11)")
     parser.add_argument("out", help="the reordered network")
     parser.add_argument("--data", nargs="+", required=True, help="training data (.bin) to sample positions from")
     parser.add_argument("--positions", type=int, default=100_000, help="positions to fit the order on")
@@ -113,7 +124,9 @@ def main():
     np.random.default_rng(args.seed).shuffle(records)
     fit = active_pairs(network, records[:args.positions])
     held_out = active_pairs(network, records[args.positions:])
-    order = greedy_order(fit) if args.method == "greedy" else sorted_order(fit)
+    method = greedy_order if args.method == "greedy" else sorted_order
+    split = THREAT_WIDTH // 2 if "threat_weights" in network else 0     # Pairs the threat rows add to come first.
+    order = np.concatenate([method(fit[:, :split]), split + method(fit[:, split:])]) if split else method(fit)
     identity = np.arange(fit.shape[1])
     print(f"{len(records):,} positions; nonzero pairs {held_out.mean():.1%}; nonzero groups of {GROUP} on the "
           f"held-out positions: {nonzero_group_share(held_out, identity):.1%} as trained, "

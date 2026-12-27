@@ -283,6 +283,13 @@ i16   out_weights[32][96]
 i32   out_bias[32]
 ```
 
+Version 10 is version 9 with threat features (`--threats` in the trainer, see `nnue.h` and
+`training/tiki_nnue/threats.py`; no version 10 network has been trained yet): the header has `u32 threat_inputs
+(59808)` after `hidden`, and `i8 threat_weights[59808][768]` (at QA) follow `ft_bias`. The engine keeps the threats'
+part in a second int16 accumulator, updated a move at a time from each move's threat changes (found from the
+move's pieces and the lines through their squares when an evaluation first needs them), and adds it to the piece
+features' accumulator saturating as the pairwise inputs are read.
+
 The engine side is `engine/core/src/nnue/` (`nnue.h` defines the features, quantisation and file format), the
 trainer's `training/tiki_nnue/` (`model.py` the float network, `export.py` the quantisation). The trainer's
 tests check that both compute the same features and the same integer evaluation.

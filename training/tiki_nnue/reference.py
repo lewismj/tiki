@@ -118,8 +118,8 @@ class Reference:
         out = []
         with torch.no_grad():
             for start in range(0, len(self.records), self.batch_size):
-                tensors = batch_tensors(self.records[start:start + self.batch_size], self.device)
-                out.append((model(*tensors[:5]) * SCALE).float().cpu().numpy())
+                tensors = batch_tensors(self.records[start:start + self.batch_size], self.device, model.threats)
+                out.append((model(*tensors[:5], *tensors[7:]) * SCALE).float().cpu().numpy())
         model.train(was_training)
         return np.concatenate(out) * self.white
 

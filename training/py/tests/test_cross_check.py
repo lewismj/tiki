@@ -54,11 +54,11 @@ def random_fens(count, seed):
     return fens
 
 
-def random_model(seed, factoriser):
+def random_model(seed, factoriser, threats=False):
     """Larger, varied weights than the initialisation: accumulators reaching the 0..1 clamp, hidden
     units on both sides of CReLU's range, the skip rows' sums rounding both ways, every bucket different."""
     torch.manual_seed(seed)
-    model = TikiNNUE(factoriser=factoriser)
+    model = TikiNNUE(factoriser=factoriser, threats=threats)
     with torch.no_grad():
         model.ft.weight.normal_(0.0, 0.15)
         model.ft_bias.uniform_(-0.5, 1.5)
@@ -71,6 +71,8 @@ def random_model(seed, factoriser):
         model.l2_bias.normal_(0.0, 0.5)
         model.out_weight.normal_(0.0, 0.8)
         model.out_bias.normal_(0.0, 0.3)
+        if threats:
+            model.threat.weight.normal_(0.0, 0.15)
     model.clip_weights()
     return model
 
@@ -93,6 +95,13 @@ class CrossCheckTests(unittest.TestCase):
 
     def test_engine_matches_reference_factorised(self):
         self.check(random_model(4, factoriser=True), FENS)
+
+    def test_engine_matches_reference_with_threats(self):
+        self.check(random_model(6, factoriser=True, threats=True), FENS)
+
+    @unittest.skipUnless(chess, "python-chess not installed")
+    def test_engine_matches_reference_with_threats_on_random_games(self):
+        self.check(random_model(7, factoriser=False, threats=True), random_fens(150, seed=13))
 
     @unittest.skipUnless(chess, "python-chess not installed")
     def test_engine_matches_reference_in_every_bucket(self):

@@ -1,0 +1,62 @@
+;;; ui/compare.eta -- The Compare page: several runs' losses and checks on one
+;;; chart each, and the settings in which they differ.
+
+(module ui.compare
+  (import std.core std.collections std.chart std.ui common.core.text domain.runlog domain.options tiki.ui ui.session ui.parts ui.help)
+  (export compare-view)
+  (begin
+
+    ;; What a validation loss depends on besides the network.
+    (define loss-options '("data" "share" "wdl" "loss_power" "validation"))
+
+    (defun differing (runs names)
+      (filter (lambda (name) (let ((vs (map (lambda (r) (option-text (or (of r 'config) '()) name)) runs))) (any? (lambda (v) (not (equal? v (car vs)))) vs))) names))
+    (defun label-of (name) (cadr (assoc name option-labels)))
+
+    (defun chart-of (chosen title y points)
+      (chart:plot 'title title 'height 300 'x (chart:axis "Epoch" 'format "int") 'y (chart:axis y 'format "num")
+        (map (lambda (c) (let ((ps (points (car c)))) (chart:line (map car ps) (map cdr ps) 'label (of (car c) 'name) 'slot (cdr c) 'key (of (car c) 'name)))) chosen)))
+
+    (defun rank-points (run band)
+      (map (lambda (c) (let ((r (run-metric (cdr c) "all" 'rank))) (cons (car c) (and r (list-ref r band))))) (reverse (of run 'checks))))
+
+    (defun compare-view (s)
+      (let* ((runs (listed-runs s)) (chosen (compared s)) (paths (map (lambda (c) (of (car c) 'path)) chosen)) (these (map car chosen)))
+        (list
+          (messages s)
+          (tiki:tiles s "compare"
+            (ui:tile 'key "runs" 'w 3 'h 10 'min-w 2 'min-h 4
+              (ui:panel 'title "Runs" 'info (help-in "compare" "runs")
+                (ui:text "Choose up to six." 'muted #t)
+                (tiki:list '(("Run" "wide") ("Epochs" "right"))
+                  (map (lambda (r) (list (of r 'name) (number->string (run-last-epoch r)))) runs)
+                  'selected (filter (lambda (i) (member (of (list-ref runs i) 'path) paths)) (iota (length runs)))
+                  'on-select (lambda (i) (let ((p (of (list-ref runs i) 'path))) (if (member p paths) (uncompare! s p) (compare! s p)))) 'flex 0)))
+            (ui:tile 'key "charts" 'w 5 'h 10 'min-w 3 'min-h 4
+              (ui:panel 'title "Losses and checks" 'info (help-in "compare" "charts")
+                (if (null? chosen)
+                  (ui:text "Choose runs on the left." 'muted #t)
+                  (let ((unlike (differing these loss-options)))
+                    (list
+                      (if (null? unlike) #f
+                        (ui:text (string-append "These losses cannot be compared directly: the runs differ in " (join-with (map label-of unlike) ", ") ". The rank below can.") 'tone "warning"))
+                      (chart-of chosen "Validation loss" "Loss" (lambda (r) (map (lambda (e) (cons (car e) (caddr e))) (run-epochs r))))
+                      (ui:select "Rank against Stockfish's scores, for positions of |score|" (map-indexed (lambda (i b) (cons (number->string i) b)) bands)
+                        'value (number->string (ui:get s 'band)) 'on-change (lambda (v) (ui:set! s 'band (string->number v))))
+                      (if (any? (lambda (r) (pair? (of r 'checks))) these)
+                        (chart-of chosen "Rank correlation (higher is better)" "Correlation" (lambda (r) (rank-points r (ui:get s 'band))))
+                        (ui:text "None of these runs was checked against reference positions." 'muted #t)))))))
+            (ui:tile 'key "differences" 'w 4 'h 10 'min-w 3 'min-h 4
+              (ui:panel 'title "Differences" 'info (help-in "compare" "differences")
+                (if (null? chosen)
+                  (ui:text "The settings in which the chosen runs differ." 'muted #t)
+                  (list
+                    (tiki:list '(("Run" "wide") ("Best loss" "right") ("Epoch" "right"))
+                      (map (lambda (r) (let ((b (run-best r))) (list (of r 'name) (if b (fixed (caddr b) 6) "\x2013;") (if b (number->string (car b)) "")))) these) 'flex 0)
+                    (let ((names (differing these (map car option-labels))))
+                      (if (null? names)
+                        (ui:text (if (= 1 (length these)) "Choose another run to see what differs." "They have the same settings.") 'muted #t)
+                        (map (lambda (name)
+                               (ui:column 'flex 0 'key name (ui:text (cadr (assoc name option-labels)) 'muted #t)
+                                 (tiki:list '(("" "half") ("" "half")) (map (lambda (r) (list (of r 'name) (let ((t (option-text (or (of r 'config) '()) name))) (if (string=? t "") "\x2013;" t)))) these) 'flex 0)))
+                          names))))))))))) ))

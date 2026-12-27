@@ -1,0 +1,78 @@
+;;; ui/parts.eta -- What several pages share: messages, choosing files, and a
+;;; job's log.
+
+(module ui.parts
+  (import std.core std.collections std.fs std.ui std.regex common.core.text domain.places domain.script tiki.ui ui.session)
+  (export messages path-row pick! picker-view log-view job-panel job-controls plural)
+  (begin
+
+    (defun plural (n one many) (string-append (grouped n) " " (if (= n 1) one many)))
+
+    (defun messages (s)
+      (list (if (ui:get s 'problem) (ui:text (ui:get s 'problem) 'tone "critical") #f)
+        (if (ui:get s 'notice) (ui:text (ui:get s 'notice) 'tone "good") #f)))
+
+    ;; Choose on this machine; (choose paths) gets them as the jobs name them,
+    ;; a list. `mode` is 'file, 'files or 'folder.
+    (defun pick! (s title mode endings now choose)
+      (ui:file-picker-open! s 'picker 'title title 'mode mode 'endings endings
+        'start (if (string=? now "") (here s (nets-folder s)) (here s now))
+        'on-choose (lambda (r) (choose (map job-path (if (string? r) (list r) r))))))
+
+    ;; Up to Eta 0.5.1, a drive or folder in the tree that cannot be read
+    ;; raises: here opening it leaves it closed, and going to it says why not.
+    (defun calm-tree (s picker)
+      (and picker
+        (let ((toggle (ui:prop picker 'on-toggle)) (go (ui:prop picker 'on-go)))
+          (apply ui:node (ui:node-type picker)
+            (append
+              (apply append (map (lambda (p) (list (car p) (cdr p))) (filter (lambda (p) (not (member (car p) '(on-toggle on-go)))) (ui:node-props picker))))
+              (list 'on-toggle (lambda (ev) (catch (toggle ev)))
+                'on-go
+                (lambda (ev)
+                  (let ((path (ui:event-ref ev "path" "")))
+                    (if (boolean? (catch (fs:file-exists? path)))
+                      (go ev)
+                      (ui:update! s 'picker
+                        (lambda (p) (hash-map-assoc p 'problem (string-append "Cannot read " path ". If it is a removable drive, it may be empty.")))))))))))))
+    (defun picker-view (s) (calm-tree s (ui:file-picker s 'picker 'height 760)))
+
+    ;; A path with buttons to choose it and, if it may be blank, to clear it.
+    (defun path-row (s label path mode endings optional choose)
+      (ui:row 'flex 0 'align "center"
+        (ui:column (ui:text label 'muted #t) (ui:text (if (string=? path "") "\x2026;" path)))
+        (tiki:controls label
+          (append (if (and optional (not (string=? path ""))) (list (list "clear" "Clear" #f (lambda () (choose "")))) '())
+            (list (list "folder" "Select" #f (lambda () (pick! s label mode endings path (lambda (ps) (choose (car ps))))))))
+          'flex 0)))
+
+    ;; --- jobs ----------------------------------------------------------
+
+    (define shown 45)
+    (defun log-view (s j)
+      (let* ((lines (job-lines s j)) (n (length lines)))
+        (if (null? lines)
+          (ui:text "Nothing written yet." 'muted #t)
+          (ui:markdown (string-append "```\n" (regex:replace "```" (join-with (drop (max 0 (- n shown)) lines) "\n") "'''") "\n```")))))
+
+    (defun job-controls (s j)
+      (tiki:controls (string-append "Job " (of j 'title))
+        (list (if (job-running? j)
+                (list "stop" "Stop" #f (lambda () (stop-job! s j)) "ask")
+                (list "clear" "Forget" #f (lambda () (forget-job! s j)) "ask")))
+        'flex 0))
+
+    ;; How a job is going, with its output.
+    (defun job-panel (s j title info)
+      (ui:panel 'title title 'info info
+        (if (not j)
+          (ui:text "No job yet." 'muted #t)
+          (let ((p (job-progress s j)))
+            (list
+              (ui:row 'flex 0 'align "center"
+                (ui:column (ui:text (of j 'title))
+                  (ui:text (string-append (job-state j) (if (> (caddr p) 0) (string-append ", step " (number->string (cadr p)) " of " (number->string (caddr p))) ""))
+                    'tone (cond ((job-running? j) "") ((equal? 0 (of j 'exit)) "good") ((string=? "Stopped" (job-state j)) "warning") (else "critical"))))
+                (job-controls s j))
+              (ui:progress "Done" 'value (progress-fraction p) 'detail (string-append (fixed (* 100.0 (progress-fraction p)) 0) "%"))
+              (log-view s j))))))))

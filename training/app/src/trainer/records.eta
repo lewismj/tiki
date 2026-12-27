@@ -1,0 +1,139 @@
+;;; trainer/records.eta -- Training data: files of fixed-size positions
+;;; (tiki_nnue/binary.py), which of them are held out, and the order they are
+;;; read in. A position is 68 bytes: 32 pieces (16 bits each, piece * 64 +
+;;; square, all ones after the last), the score (16 bits, for the side to
+;;; move), the result (2, 1 or 0) and the side to move.
+;;;
+;;; Held out are blocks of consecutive positions, so whole games but for those
+;;; at a block's edge. Which blocks depends on the file's name and size and
+;;; the seed only, and is the same as train_streaming.py's choice.
+
+(module trainer.records
+  (import std.core std.collections std.fs std.math std.torch std.random common.core.text trainer.numpy)
+  (export record-bytes record-words data-files count-records make-data data-training data-validation data-training-count data-validation-count data-pass-count
+    data-paths split-blocks pass-order validation-ranges range-list range-size read-range start-of-file)
+  (begin
+
+    (define record-bytes 68)
+    ;; Records are held as rows of 32-bit words, which move faster than bytes.
+    (define record-words 17)
+    (define magic "TIKIBIN1")
+    (define start-of-file 8)
+    (define block-size 4096)
+    (define chunk-size 262144)
+
+    (defun ends-with? (s end) (let ((n (string-length s)) (k (string-length end))) (and (>= n k) (string=? end (substring s (- n k) n)))))
+
+    ;; The .bin and .txt files among `paths`, folders opened, in order; `opened`
+    ;; gives the path to open one by.
+    (defun data-files (paths opened)
+      (let loop ((paths (append-all (map (lambda (p)
+                                  (if (equal? #t (catch (fs:directory? (opened p))))
+                                    (map (lambda (n) (under p n)) (sort string<? (filter (lambda (n) (or (ends-with? n ".bin") (ends-with? n ".txt"))) (fs:list-directory (opened p)))))
+                                    (list p)))
+                           paths))) (seen '()))
+        (cond ((null? paths) (reverse seen)) ((member (car paths) seen) (loop (cdr paths) seen)) (else (loop (cdr paths) (cons (car paths) seen))))))
+    (defun append-all (lists) (apply append lists))
+
+    (defun count-records (path)
+      (let ((bytes (- (fs:file-size path) start-of-file)))
+        (when (or (< bytes 0) (not (equal? (map char->integer (string->list magic)) (to-list (tflatten (tensor-from-file path 0 1 start-of-file))))))
+          (error (string-append path ": not a tiki binary data file")))
+        (unless (= 0 (modulo bytes record-bytes)) (error (string-append path ": truncated (" (number->string bytes) " bytes of positions)")))
+        (quotient bytes record-bytes)))
+    (defun string->list (s) (map (lambda (i) (string-ref s i)) (iota (string-length s))))
+
+    ;; --- what is held out ----------------------------------------------
+
+    ;; A range is (file first end), of positions, and what is kept of them is a
+    ;; tensor of such rows: there may be 100,000; runs of blocks are cut into
+    ;; ranges of at most a chunk, whole blocks each.
+    (defun cut (file from to block count)
+      (let* ((step (* block (max 1 (quotient chunk-size block)))) (end (min count (* to block))))
+        (let loop ((a (* from block)) (out '())) (if (>= a end) out (loop (+ a step) (cons (list file a (min end (+ a step))) out))))))
+
+    ;; (training . validation), lists of ranges of file number `file`.
+    (defun split-blocks (file name count fraction seed)
+      (if (= count 0) (cons '() '())
+        (let* ((block (max 1 (min block-size (quotient count 100)))) (blocks (quotient (+ count block -1) block))
+               (held (if (> fraction 0) (min (max 1 (exact (round (* blocks fraction)))) (max 0 (- blocks 1))) 0)))
+          (let loop ((chosen (numpy-choose (numpy-rng (list seed (crc32 name))) blocks held)) (at 0) (training '()) (validation '()))
+            (if (null? chosen)
+              (cons (reverse (append (cut file at blocks block count) training)) (reverse validation))
+              ;; A run of consecutive held blocks.
+              (let* ((from (car chosen)) (rest (let run ((c (cdr chosen)) (next (+ from 1))) (if (and (pair? c) (= (car c) next)) (run (cdr c) (+ next 1)) (cons next c)))) (to (car rest)))
+                (loop (cdr rest) to (append (cut file at from block count) training) (append (cut file from to block count) validation))))))))
+
+    (defun range-size (r) (- (caddr r) (cadr r)))
+    (defun total (ranges) (foldl (lambda (n r) (+ n (range-size r))) 0 ranges))
+
+    ;; --- a set of files ------------------------------------------------
+
+    ;; `paths` are the files, `opened` as for data-files. `shares`
+    ;; is a list of (path . fraction): that fraction of the training positions
+    ;; comes from the file, however small it is.
+    (defun make-data (paths opened fraction seed shares)
+      (let* ((splits (map-indexed (lambda (i p) (split-blocks i (base-name p) (count-records (opened p)) fraction seed)) paths))
+             (training (map car splits)) (sizes (map total training)) (repeats (repeats-of paths sizes shares)))
+        (hash-map 'paths (list->vector (map opened paths)) 'training (range-rows (append-all training)) 'validation (range-rows (append-all (map cdr splits)))
+          'training-count (foldl + 0 sizes) 'validation-count (foldl (lambda (n s) (+ n (total (cdr s)))) 0 splits)
+          'repeats (list->vector repeats) 'pass-count (exact (round (foldl + 0 (map2 * sizes repeats)))))))
+
+    (defun range-rows (ranges) (reshape (from-list (append-all ranges) 'int64) '(-1 3)))
+    (defun range-list (rows)
+      (let loop ((ns (reverse (to-list (tflatten rows)))) (out '())) (if (null? ns) out (loop (cdr (cdr (cdr ns))) (cons (list (caddr ns) (cadr ns) (car ns)) out)))))
+
+    ;; How often each file's ranges are read in a pass.
+    (defun repeats-of (paths sizes shares)
+      (if (null? shares) (map (lambda (p) 1) paths)
+        (let* ((parts (map cdr shares)) (rows (map2 cons paths sizes)) (shared (lambda (row) (assoc (car row) shares)))
+               (rest (foldl (lambda (n row) (if (shared row) n (+ n (cdr row)))) 0 rows)))
+          (unless (and (every? (lambda (p) (and (> p 0) (< p 1))) parts) (< (foldl + 0 parts) 1)) (error "each share must be between 0 and 1, and together below 1"))
+          (when (or (= rest 0) (any? (lambda (row) (and (shared row) (= 0 (cdr row)))) rows)) (error "shares need training positions in the shared files and in the others"))
+          (let ((all (/ rest (- 1.0 (foldl + 0 parts))))) (map (lambda (row) (if (shared row) (/ (* (cdr (shared row)) all) (cdr row)) 1)) rows)))))
+
+    (defun field (key) (lambda (data) (hash-map-ref data key)))
+    (define data-paths (field 'paths))
+    (define data-training (field 'training))
+    (define data-validation (field 'validation))
+    (define data-training-count (field 'training-count))
+    (define data-validation-count (field 'validation-count))
+    ;; The positions of a pass, which shares make more than there are.
+    (define data-pass-count (field 'pass-count))
+
+    ;; --- the order they are read in ------------------------------------
+
+    ;; The training ranges of one pass in a random order: each once, or with
+    ;; shares as often as its file asks, a fraction being the chance of one more.
+    (defun pass-order (data g)
+      (let* ((repeats (hash-map-ref data 'repeats))
+             (all (list->vector
+                    (reverse
+                      (foldl
+                        (lambda (out r)
+                          (let ((n (vector-ref repeats (car r))))
+                            (let more ((k (if (= n 1) 1 (+ (exact (floor n)) (if (< (random:uniform! g) (- n (floor n))) 1 0)))) (out out)) (if (= k 0) out (more (- k 1) (cons r out))))))
+                        '() (range-list (data-training data)))))))
+        (let loop ((i (- (vector-length all) 1)))
+          (when (> i 0)
+            (let* ((j (random:integer! g (+ i 1))) (x (vector-ref all i))) (vector-set! all i (vector-ref all j)) (vector-set! all j x))
+            (loop (- i 1))))
+        (vector->list all)))
+
+    ;; What is validated: every held-out position in order, or the first
+    ;; `limit` (0: no limit) in an order fixed by the seed.
+    (defun validation-ranges (data limit seed)
+      (let ((rows (data-validation data)))
+        (if (or (= limit 0) (<= (data-validation-count data) limit)) rows
+          (let ((v (list->vector (range-list rows))))
+            (let loop ((order (numpy-permutation (numpy-rng (list seed)) (vector-length v))) (left limit) (out '()))
+              (if (or (= left 0) (null? order)) (range-rows (reverse out))
+                (let* ((r (vector-ref v (car order))) (n (min left (range-size r)))) (loop (cdr order) (- left n) (cons (list (car r) (cadr r) (+ (cadr r) n)) out)))))))))
+
+    ;; A range's positions, a tensor of rows of 32-bit words.
+    (defun read-range (data r)
+      ;; The bytes' own handle is let go here: it would keep the memory after
+      ;; the rows are freed, until the collector came by.
+      (let* ((bytes (tensor-from-file (vector-ref (data-paths data) (car r)) (+ start-of-file (* record-bytes (cadr r))) (range-size r) record-bytes)) (rows (view-dtype bytes 'int32)))
+        (tensor-free! bytes)
+        rows))))

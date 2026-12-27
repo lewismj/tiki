@@ -95,6 +95,13 @@ int main(int argc, char* argv[]) {
     RUN_TEST(test_nnue_evaluate_colour_symmetric);
     RUN_TEST(test_nnue_save_load_round_trip);
     RUN_TEST(test_nnue_incremental_matches_refresh);
+    RUN_TEST(test_nnue_threat_known_values);
+    RUN_TEST(test_nnue_threats_in_range_and_unique);
+    RUN_TEST(test_nnue_threat_symmetry);
+    RUN_TEST(test_nnue_zero_threat_rows_change_nothing);
+    RUN_TEST(test_nnue_threat_evaluate_colour_symmetric);
+    RUN_TEST(test_nnue_threat_save_load_round_trip);
+    RUN_TEST(test_nnue_threat_incremental_matches_refresh);
     RUN_TEST(test_nnue_output_simd_matches_scalar);
     RUN_TEST(test_nnue_output_reference_formula);
     RUN_TEST(test_nnue_refresh_matches_plain_sum);

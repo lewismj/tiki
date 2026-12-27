@@ -50,7 +50,8 @@ def average(states, weights):
 
 def model_from_state(state):
     """A TikiNNUE holding 'state', its width and factoriser taken from the weights."""
-    model = TikiNNUE(hidden=state["ft.weight"].shape[1], factoriser="factor.weight" in state)
+    model = TikiNNUE(hidden=state["ft.weight"].shape[1], factoriser="factor.weight" in state,
+                     threats="threat.weight" in state)
     model.load_state_dict(state)
     return model
 

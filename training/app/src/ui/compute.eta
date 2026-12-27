@@ -1,0 +1,142 @@
+;;; ui/compute.eta -- The Compute page, laid out as Maui's: how much of this
+;;; machine training may use, the device it runs on, what is training now, and
+;;; a trace of the app's own actors.
+
+(module ui.compute
+  (import std.core std.collections std.actor.trace std.chart std.os std.ui common.core.text domain.runlog actor.tracer actor.watchers tiki.ui ui.help ui.session ui.parts)
+  (export compute-view processors)
+  (begin
+
+    (define processors (let ((n (string->number (let ((v (os:getenv "NUMBER_OF_PROCESSORS"))) (if (string? v) v "")))) ) (if n n 64)))
+
+    (defun machine (s key) (of (or (ui:get s 'machine) '()) key))
+
+    ;; --- settings ------------------------------------------------------
+
+    (define million 1000000)
+    (defun buffer-millions (s) (max 1 (exact (round (/ (or (parse-count (form-ref s 'buffer)) (* 8 million)) (* 1.0 million))))))
+    ;; Two buffers of 68-byte positions (trainer/loader.eta).
+    (defun buffer-bytes (s) (* 2 68 million (buffer-millions s)))
+    (defun whole-of (text least) (max least (or (parse-count text) least)))
+
+    ;; The settings' ⓘ page: help/compute/settings.md, then what they take now.
+    (defun settings-help (s)
+      (let ((row (lambda (label value) (string-append "| " label " | " value " |\n"))) (memory (machine s 'memory)))
+        (string-append (or (help-in "compute" "settings") "")
+          "\n## Limits\n\nWhat the next run takes with these settings, not what is in use now:\n\n| | |\n|---|---|\n"
+          (row "Shuffle buffer" (size-text (buffer-bytes s)))
+          (row "Memory of the machine" (if memory (size-text (cdr memory)) "not known")))))
+
+    (defun settings-panel (s)
+      (let ((memory (machine s 'memory)) (bytes (buffer-bytes s)))
+        (ui:panel 'title "Settings" 'info (settings-help s)
+          (ui:dial "Shuffle buffer (million positions)" 'min 1 'max 256 'step 1 'whole #t 'log #t 'value (buffer-millions s)
+            'hint (string-append "Takes " (size-text bytes) " of memory")
+            'on-change (lambda (v) (form-set! s 'buffer (string-append (number->string (exact (round v))) "M"))))
+          (ui:dial "Threads for data jobs" 'min 0 'max processors 'step 1 'whole #t 'value (min processors (whole-of (set-ref s 'threads) 0))
+            'hint "Converting and relabelling. 0: the tool's own choice"
+            'on-change (lambda (v) (set-set! s 'threads (number->string (exact (round v))))))
+          (ui:text "Saved, and used by the next run. What they take is under ⓘ." 'muted #t)
+          (cond
+            ((and memory (> bytes (cdr memory))) (ui:text "The shuffle buffer is larger than the machine's memory: the run would be killed." 'tone "critical"))
+            ((and memory (> bytes (* 0.6 (cdr memory)))) (ui:text "The shuffle buffer takes most of the memory: the run may be killed when anything else needs some." 'tone "warning"))
+            (else #f)))))
+
+    ;; --- the device ----------------------------------------------------
+
+    ;; (what --device gets, name, memory, state) of each. The first GPU is the
+    ;; trainer's own choice, so nothing is passed for it.
+    (defun devices (s)
+      (let ((gpus (or (machine s 'gpus) '())))
+        (append
+          (map-indexed
+            (lambda (i g)
+              (list (if (= i 0) "" (string-append "cuda:" (number->string i))) (car g) (string-append (fixed (/ (or (list-ref g 3) 0) 1024.0) 0) " GB")
+                (string-append (fixed (or (cadr g) 0) 0) "% busy, " (fixed (or (list-ref g 4) 0) 0) " \xb0;C")))
+            gpus)
+          (list (list "cpu" "Processor" (if (machine s 'memory) (size-text (cdr (machine s 'memory))) "\x2026;") "Much slower than a GPU")))))
+
+    (defun device-panel (s)
+      (let* ((all (devices s)) (now (form-ref s 'device)) (place (place-of now (map car all))) (linux (not (string=? "" (ui:get s 'distro)))))
+        (ui:panel 'title "Configure compute" 'info (help-in "compute" "device")
+          (tiki:list '(("Train on" "wide") ("Memory" "right") ("State" "left")) (map cdr all)
+            'selected (or place 0) 'on-select (lambda (i) (form-set! s 'device (car (list-ref all i)))) 'flex 0)
+          (if (and (null? (or (machine s 'gpus) '())) (ui:get s 'machine)) (ui:text "No NVIDIA GPU answers here: training would use the processor." 'tone "warning") #f)
+          (if linux
+            (ui:text (string-append "Jobs run in WSL (" (ui:get s 'distro) "), which " (if (machine s 'up) "is running." "starts with the first job.") " How much memory it may use is set in .wslconfig.") 'muted #t)
+            #f)
+          (tiki:controls "Configure compute" (list (list "retry" "Check again" #f (lambda () (when (ui:get s 'machine-actor) (look-now! s))))) 'flex 0))))
+
+    ;; --- training now --------------------------------------------------
+
+    ;; A bar for `used` of `all`, or nothing if either is not known.
+    (defun use (label used all text)
+      (if (and used all (> all 0)) (ui:progress label 'value (min 1.0 (/ used (* 1.0 all))) 'detail (string-append (text used) " of " (text all))) #f))
+    (defun gb (mib) (string-append (fixed (/ mib 1024.0) 1) " GB"))
+
+    (defun training-panel (s)
+      (let* ((gpu (gpu-of s)) (memory (machine s 'memory)) (disk (machine s 'disk)) (processes (training-processes (ui:get s 'machine))) (live (live-runs s)) (run (and (pair? live) (car live)))
+             (named (lambda (p) (and (cdr p) (base-name (cdr p))))))
+        (ui:panel 'title "Training now" 'info (help-in "compute" "training-now")
+          (if run (ui:text (of run 'name)) (ui:text (if (null? processes) "Nothing is training." "The run is starting.") 'muted #t))
+          (if gpu (ui:progress "GPU" 'value (/ (or (cadr gpu) 0) 100.0) 'detail (string-append (fixed (or (cadr gpu) 0) 0) "%")) #f)
+          (if gpu (use "GPU memory" (caddr gpu) (list-ref gpu 3) gb) #f)
+          (if memory (use "Memory" (- (cdr memory) (car memory)) (cdr memory) size-text) #f)
+          (if (and memory (< (car memory) (* 0.1 (cdr memory))))
+            (ui:text "Memory is nearly gone: whatever uses most, often the training, may be killed. See what else is running, a build for instance." 'tone "critical")
+            #f)
+          (if disk (use "Disk of the networks" (- (cdr disk) (car disk)) (cdr disk) size-text) #f)
+          (if run
+            (list
+              (ui:progress "Run finished" 'value (run-fraction run) 'detail (string-append "epoch " (number->string (or (of run 'epoch) 0)) " / " (number->string (run-total-epochs run))))
+              (ui:kv (list (cons "Speed" (if (pair? (of run 'rates)) (string-append (grouped (cadr (car (of run 'rates)))) " positions/s") "\x2013;"))
+                       (cons "GPU temperature" (if (and gpu (list-ref gpu 4)) (string-append (fixed (list-ref gpu 4) 0) " \xb0;C") "\x2013;"))
+                       (cons "GPU power" (if (and gpu (list-ref gpu 5)) (string-append (fixed (list-ref gpu 5) 0) " W") "\x2013;")))))
+            #f)
+          (if (null? processes) #f
+            (list
+              (ui:text (string-append "Training processes: " (number->string (length processes)) ". Runs started in a terminal are here too.") 'muted #t)
+              (tiki:list '(("Run" "wide") ("Process" "right") ("Started from" "left"))
+                (map (lambda (p)
+                       (list (or (named p) "\x2013;") (number->string (car p))
+                         (if (any? (lambda (j) (and (job-running? j) (string=? "train" (of j 'stage)) (equal? (named p) (of j 'title)))) (jobs-now s)) "This app" "Elsewhere")))
+                  processes)
+                'flex 0))))))
+
+    ;; --- the actors ----------------------------------------------------
+
+    (define trace-seconds (number->string (exact (round (/ tracer-keep-ms 1000)))))
+
+    ;; This app's actors over the last seconds (actor/tracer.eta): when each
+    ;; ran and the messages between them, or who messages whom.
+    (defun actors-panel (s)
+      (let* ((trace (ui:get s 'trace)) (events (and trace (car trace))) (names (if trace (cadr trace) '()))
+             (dropped (if trace (caddr trace) 0)) (shown (ui:get s 'trace-view)))
+        (ui:panel 'title "Actors" 'info (help-in "compute" "actors")
+          (ui:text (string-append "What this app's actors did in the last " trace-seconds " seconds. Training itself is a process of its own. Traced only while this page is open.") 'muted #t)
+          (ui:tabs '(("timeline" . "Timeline") ("messages" . "Who messages whom"))
+            'value shown
+            'on-change (lambda (v) (ui:set! s 'trace-view v))
+            (cond
+              ((not events) (ui:text "Starting the trace." 'muted #t))
+              ((null? events) (ui:text (string-append "No actor has done anything in the last " trace-seconds " seconds.") 'muted #t))
+              ((string=? shown "messages")
+               (let ((graph (trace-message-graph events names)))
+                 (chart:dag (cdr (assq 'nodes graph)) (cdr (assq 'edges graph)) 'height 180)))
+              (else
+                (let ((timeline (trace-timeline events names)))
+                  (chart:timeline (cdr (assq 'lanes timeline))
+                    'spans (cdr (assq 'spans timeline)) 'marks (cdr (assq 'marks timeline)) 'arrows (cdr (assq 'arrows timeline))
+                    'window (* 1000 tracer-keep-ms) 'height 180)))))
+          (if (> dropped 0) (ui:text (string-append (number->string dropped) " events were lost: there were too many to keep.") 'muted #t) #f))))
+
+    (defun compute-view (s)
+      (list
+        (messages s)
+        (tiki:tiles s "compute"
+          ;; As in Maui: the actors across the top; under them, left, the
+          ;; settings and the device, and right, what is training.
+          (ui:tile 'key "settings" 'x 0 'y 4 'w 6 'h 5 'min-w 2 'min-h 3 (settings-panel s))
+          (ui:tile 'key "device" 'x 0 'y 9 'w 6 'h 4 'min-w 4 'min-h 3 (device-panel s))
+          (ui:tile 'key "training" 'x 6 'y 4 'w 6 'h 9 'min-w 4 'min-h 3 (training-panel s))
+          (ui:tile 'key "actors" 'x 0 'y 0 'w 12 'h 4 'min-w 4 'min-h 3 (actors-panel s)))))))

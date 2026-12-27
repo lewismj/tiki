@@ -43,6 +43,14 @@ HalfKAv2_hm (22528) -> 512 per side -> pairwise -> concat (512) -> 16 -> CReLU -
   learnt and only learn their difference. On export the shared rows are added into every bucket's
   rows, so the network file and the engine are the same as without it. On 30M positions of 2026-09
   (3 epochs) it lowered the validation loss from 0.02709 to 0.02634, about 6% slower to train.
+- **Threat features (`--threats`, network format version 10; not yet trained).** A second input set
+  whose rows are added into the same accumulator: one feature per piece that attacks a piece (kings
+  attack nothing and are never victims; pawns threaten knights and rooks, bishops and rooks pawns to
+  rooks, knights and queens pawns to queens; a same-type pair that attack each other counts once),
+  oriented as the piece features but without king buckets, 59,808 in all and at most 240 active
+  (`tiki_nnue/threats.py`, `nnue.h`). Their rows are int8 at QA in the file. They start at zero, so
+  `--init` from a version 9 checkpoint starts the threat network as that network. The batch features
+  are computed on the device like the piece features; the loader's speed with them hasn't been measured.
 - **Quantisation.** Accumulator × 255 (QA) as int16. The hidden layer's inputs are the pairwise
   products (x × y) >> 9 of the clamped (0..255) halves, 0..127 (QI) as uint8; its weights × 64 (QW) as int8 (clipped to
   127 / 64 in training) and biases × QI × QW (QH = 8128, an activation of 1.0) as int32, so the
@@ -445,6 +453,7 @@ Set `TIKI_APP` to the `tiki` binary to include the engine cross-check in the tes
 | `--loss-power` | 2 | exponent of the error between win probabilities: 2 is the MSE, above 2 weights large errors more (Stockfish uses 2.5). With a power other than 2 the log also gives the validation MSE, since losses at different powers don't compare; resuming with another power is allowed |
 | `--hidden` | 768 | accumulator width per side (the engine's `NNUE_HIDDEN`) |
 | `--factoriser` | off | train shared rows across the king buckets as well (see Network); a checkpoint resumes only with the setting it was trained with |
+| `--threats` | off | add the threat features (format version 10, see Network); `--init` from a checkpoint without them starts them at zero, `--resume` needs the same setting |
 | `--validation` | 0.02 | fraction held out for the validation loss, as whole games |
 | `--batch-size` | 16384 | |
 | `--workers` | 4 | processes converting `.txt` data to `.bin` |
@@ -708,7 +717,8 @@ TIKI_APP=../build/engine/app/tiki python3 -m unittest discover -s tests
 |---|---|
 | `test_features.py` | known indices (the same values the C tests use), range, uniqueness, and colour-flip and mirror symmetry |
 | `test_model.py` | colour symmetry of the float model; converting white-relative scores to the side to move; the 32 output buckets (piece count, queens, from a FEN and from the trainer's features); each bucket using only its own layer stack; every bucket starting the same; the hidden layer as own plus shared, by hand; clipping the hidden weights' sums to int8; the file round trip (dtypes too) and rejecting older versions; the integer eval exactly the float model's on the quantised weights once the hidden inputs are rounded as the engine rounds them; the uint8 / int16 limits the engine's SIMD relies on; a small training run reducing the loss and training the buckets' own layers; `--loss-power` (2 is the MSE, other powers, a finite gradient at 0, rejecting powers below 1) and the validation MSE logged beside it; the factoriser: starting as the plain net, each feature adding its shared row, evaluating and exporting exactly as the folded plain net, clipping the sums, training the shared rows, and resuming only with the same setting |
-| `test_cross_check.py` | exports random networks (with and without the factoriser) and checks that `tiki nnue-eval` gives exactly `quantised_eval()`, on fixed positions covering each queen combination and on 150 positions from random games (most of the 32 buckets); skipped unless `TIKI_APP` is set. Run it against a SIMD build and a plain C one (`-DTIKI_ARCH=general-64`) |
+| `test_threats.py` | the threat features: their count (59,808), every index distinct and in range, kings, pawn victims, sliders stopping at the first piece, same-type pairs counted once, colour-flip and mirror symmetry, at most 240 active, the batch version matching the reference (fixed positions and 300 from random games); a threat model with zero rows matching the plain one, its rows training, clipping, and the version 10 file round trip and integer evaluation |
+| `test_cross_check.py` | exports random networks (with and without the factoriser, and with threat features) and checks that `tiki nnue-eval` gives exactly `quantised_eval()`, on fixed positions covering each queen combination and on 150 positions from random games (most of the 32 buckets); skipped unless `TIKI_APP` is set. Run it against a SIMD build and a plain C one (`-DTIKI_ARCH=general-64`) |
 | `test_data.py` | the batch features computed from binary records match `parse_line` and `collate`, including on positions from random games; converting text to binary (blank lines, CRLF, a missing final newline, any number of workers) and loading the result; rejecting files that aren't binary data or are truncated |
 | `test_lichess.py` | converts a small `.pgn.zst` built in the test: only analysed games are parsed; the quiet-position, mate-score, opening, Elo, score and sample filters; the output reads back in the trainer, and the binary output is the text output encoded. Skipped without `python-chess` or `zstandard` |
 | `test_lichess_download.py` | retrying failed downloads with longer pauses, giving up after the retries, not retrying an unpublished month; counting a partial download towards the space needed |

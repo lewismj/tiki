@@ -1,0 +1,41 @@
+;;; actor/shell.eta -- Commands for the system the jobs run in: Linux, or WSL
+;;; on Windows.
+
+(module actor.shell
+  (import std.core std.collections std.os std.process std.regex common.core.text domain.places)
+  (export remove-empty-folder! trainer-argv linux-argv linux-run linux-up? default-distro windows-run)
+  (begin
+
+    ;; A Linux command as this machine starts it: (program . arguments).
+    (defun linux-argv (argv) (if (windows?) (append '("wsl.exe" "-e") argv) argv))
+
+    (define utf8 '(env . (("WSL_UTF8" . "1"))))
+
+    ;; What a command prints, or #f if it fails or takes too long.
+    (defun windows-run (argv ms)
+      (let ((r (catch (process:run (car argv) (cdr argv) (list utf8 (cons 'timeout-ms ms))))))
+        (and (pair? r) (equal? 0 (car r)) (string? (cadr r)) (cadr r))))
+    (defun linux-run (argv ms) (windows-run (linux-argv argv) ms))
+
+    ;; This machine's own rmdir, which leaves a folder that is not empty.
+    (defun remove-empty-folder! (path) (windows-run (if (windows?) (list "cmd.exe" "/c" "rmdir" (regex:replace "/" path "\\")) (list "rmdir" path)) 8000))
+
+    ;; Whether WSL is running. Asking does not start it, so that looking at the
+    ;; app does not take the memory a WSL machine does.
+    (defun linux-up? () (or (not (windows?)) (let ((r (windows-run '("wsl.exe" "--list" "--running" "--quiet") 8000))) (and r (not (blank? r))))))
+
+    ;; The Eta that runs programs, by its path: what ETA_ETAI_PATH names, or the
+    ;; first on the PATH.
+    (defun find-etai ()
+      (let ((given (os:getenv "ETA_ETAI_PATH")) (path (os:getenv "PATH")) (name (if (windows?) "etai.exe" "etai")))
+        (let loop ((places (append (if (string? given) (list given) '()) (map (lambda (f) (under f name)) (filter (lambda (f) (not (blank? f))) (vector->list (regex:split (if (windows?) ";" ":") (if (string? path) path ""))))))))
+          (cond ((null? places) (error "there is no etai on the PATH, which training needs")) ((file-exists? (car places)) (car places)) (else (loop (cdr places)))))))
+
+    ;; What a job runs to train, before the options, given the app's src
+    ;; folder. On Windows it is a Windows program, started from WSL as any
+    ;; other job is; a signal to it there ends it here.
+    (defun trainer-argv (src) (list (job-path (find-etai)) (regex:replace "\\\\" (under src "tiki_trainer.eta") "/") "--"))
+
+    ;; The distribution jobs run in, WSL's default; "" if there is none.
+    (defun default-distro ()
+      (let ((r (and (windows?) (windows-run '("wsl.exe" "--list" "--quiet") 8000)))) (if (and r (not (blank? r))) (trim (vector-ref (regex:split "\\r?\\n" (trim r)) 0)) "")))))

@@ -1,0 +1,39 @@
+;;; domain/tidy.eta -- Which runs are old, and which of a run's files can go.
+;;; A run is as actor/watchers.eta gives it. Nothing here touches a file.
+
+(module domain.tidy
+  (import std.core std.collections common.core.text domain.places domain.runlog)
+  (export run-bytes files-needed older-files older-bytes runs-needing cleared?)
+  (begin
+
+    (defun plain (n) (number->string n))
+    (defun size (x) (or x 0))
+    (defun files-of (run) (or (of run 'files-of) '()))
+
+    ;; What a run's checkpoints and networks take.
+    (defun run-bytes (run) (foldl (lambda (n f) (+ n (size (cadr f)) (size (caddr f)))) 0 (files-of run)))
+
+    ;; The files of `run` that `other` began from, or was compared with.
+    (defun files-used (run other)
+      (map base-name
+        (filter (lambda (p) (string=? (parent-of p) (of run 'path)))
+          (map job-path (filter string? (map (lambda (key) (config-of other key)) '("init" "resume" "reference_compare")))))))
+    (defun others (run runs) (filter (lambda (r) (not (equal? (of r 'path) (of run 'path)))) runs))
+
+    (defun files-needed (run runs) (apply append (map (lambda (r) (files-used run r)) (others run runs))))
+    ;; Those of `runs` that need a file of `run`.
+    (defun runs-needing (run runs) (filter (lambda (r) (pair? (files-used run r))) (others run runs)))
+
+    ;; (name . bytes) of the checkpoints and networks before the last epoch's,
+    ;; but for those that others of `runs` need.
+    (defun older-files (run runs)
+      (let* ((all (files-of run)) (last (foldl (lambda (n f) (max n (car f))) 0 all)) (needed (files-needed run runs)))
+        (filter (lambda (f) (and (cdr f) (not (member (car f) needed))))
+          (apply append
+            (map (lambda (f) (let ((name (string-append "tiki-" (plain (car f))))) (list (cons (string-append name ".pt") (cadr f)) (cons (string-append name ".nnue") (caddr f)))))
+              (filter (lambda (f) (< (car f) last)) all))))))
+    (defun older-bytes (run runs) (foldl (lambda (n f) (+ n (cdr f))) 0 (older-files run runs)))
+
+    ;; `cleared` has, by its path, when each cleared run's log was last written:
+    ;; one that has trained since is not cleared any more.
+    (defun cleared? (cleared run) (equal? (hash-map-ref cleared (of run 'path) #f) (or (of run 'changed) "")))))

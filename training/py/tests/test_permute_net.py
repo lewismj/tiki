@@ -14,6 +14,7 @@ from permute_net import GROUP, active_pairs, greedy_order, nonzero_group_share, 
 from tests.test_cross_check import FENS, random_model
 from tiki_nnue import binary
 from tiki_nnue.export import quantise, quantised_eval, read_network, write_network
+from tiki_nnue.model import THREAT_WIDTH
 
 
 class PermuteNetTests(unittest.TestCase):
@@ -28,6 +29,17 @@ class PermuteNetTests(unittest.TestCase):
         reordered = permuted(self.network, order)
         for fen in FENS:
             self.assertEqual(quantised_eval(self.network, fen), quantised_eval(reordered, fen), fen)
+
+    def test_reordered_threat_network_evaluates_the_same(self):
+        """Threat pairs reordered among themselves and the rest among themselves, as main does."""
+        network = quantise(random_model(6, factoriser=True, threats=True))
+        pairs = network["ft_bias"].shape[0] // 2
+        split = THREAT_WIDTH // 2
+        rng = np.random.default_rng(7)
+        order = np.concatenate([rng.permutation(split), split + rng.permutation(pairs - split)])
+        reordered = permuted(network, order)
+        for fen in FENS:
+            self.assertEqual(quantised_eval(network, fen), quantised_eval(reordered, fen), fen)
 
     def test_reordered_network_survives_the_file_format(self):
         pairs = self.network["ft_bias"].shape[0] // 2

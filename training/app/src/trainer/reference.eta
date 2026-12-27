@@ -1,0 +1,88 @@
+;;; trainer/reference.eta -- The network against positions that a strong engine
+;;; has scored, after each epoch: a check that does not depend on what is
+;;; trained towards. tiki_nnue/reference.py says how to read its figures;
+;;; domain/runlog.eta reads its lines from the log.
+;;;
+;;; By |score|: scale, the median of |network| / |score|, and rank, their rank
+;;; correlation. By |network|: calib, the median of score / network. And how
+;;; often the signs agree where |score| is 100 or more.
+
+(module trainer.reference
+  (import std.core std.collections std.io std.regex std.torch common.core.text trainer.features trainer.network trainer.positions trainer.export)
+  (export read-reference reference-count compare-lines report-lines)
+  (begin
+
+    (define bands '((0 50) (50 150) (150 300) (300 1000)))
+    (define least-score 20)
+
+    ;; `compare` is an exported network's file, or #f, and `name` what the log
+    ;; calls it.
+    (defun read-reference (path compare name tables)
+      (let* ((rows (read-rows path)) (device (hash-map-ref tables 'device)) (positions (map (lambda (r) (fen-pieces (string-append (car r) " ") 65535)) rows)) (sides (map cdr positions))
+             (white (from-list (map (lambda (s) (if (= s 1) -1.0 1.0)) sides) 'float64)) (sets (map caddr rows))
+             (names (reverse (foldl (lambda (seen s) (if (member s seen) seen (cons s seen))) '() sets)))
+             (inputs (position-inputs tables (to-device (reshape (from-list (apply append (map car positions)) 'int64) (list (length rows) 32)) device) (to-device (from-list sides 'int64) device) #t)))
+        (hash-map 'count (length rows) 'inputs inputs 'white white 'scores (from-list (map cadr rows) 'float64)
+          'groups (cons (cons "all" (ones (list (length rows)) 'bool)) (map (lambda (name) (cons name (to-dtype (from-list (map (lambda (s) (if (string=? s name) 1 0)) sets) 'int64) 'bool))) names))
+          'compare-name name 'compare (if compare (t* (to-device (evaluate-exported (read-exported compare device) inputs) "cpu") white) #f))))
+    (defun reference-count (ref) (hash-map-ref ref 'count))
+
+    (defun read-rows (path)
+      (let ((in (open-input-file path)))
+        (let loop ((out '()))
+          (let ((line (read-line in)))
+            (cond ((not (string? line)) (close-port in) (if (null? out) (error (string-append path ": no positions")) (reverse out)))
+              ((regex:search "^\\s*(#|$)" line) (loop out))
+              (else
+               (let* ((fields (regex:split "\\|" line)) (score (and (= 3 (vector-length fields)) (number-of (vector-ref fields 1)))))
+                 (unless score (error (string-append path ": expected 'fen | score | set', got '" line "'")))
+                 (loop (cons (list (trim (vector-ref fields 0)) (* 1.0 score) (trim (vector-ref fields 2))) out)))))))))
+
+    ;; --- the figures ---------------------------------------------------
+
+    (defun some? (mask) (item (tany mask)))
+    (defun median (t) (if (= 0 (car (shape t))) #f (item (tquantile t 0.5))))
+    (defun ranks (t) (let* ((n (car (shape t))) (out (zeros (list n) 'float64))) (index-put! out (argsort t 0 'stable) (arange 0 n 1 'float64)) out))
+    (defun correlation (a b)
+      (if (< (car (shape a)) 3) #f
+        (let* ((off (lambda (t) (let ((r (ranks t))) (t- r (mean r))))) (x (off a)) (y (off b))) (/ (item (tsum (t* x y))) (sqrt (* (item (tsum (t* x x))) (item (tsum (t* y y)))))))))
+
+    ;; (scale rank calib sign), the first three a number, or #f, for each band.
+    (defun measures (net score)
+      (let* ((size (tabs score)) (own (tabs net)) (pick (lambda (t mask) (masked-select t mask))) (within (lambda (t low high) (logical-and (t>= t low) (t< t high)))) (clear (t>= size 100)))
+        (list
+          (map (lambda (b) (let ((m (within size (max least-score (car b)) (cadr b)))) (median (t/ (pick own m) (pick size m))))) bands)
+          (map (lambda (b) (let ((m (within size (car b) (cadr b)))) (correlation (pick net m) (pick score m)))) bands)
+          (map (lambda (b) (let ((m (within own (max least-score (car b)) (cadr b)))) (median (t/ (pick score m) (pick net m))))) bands)
+          (if (some? clear) (item (mean (to-dtype (t= (t> (pick net clear) 0) (t> (pick score clear) 0)) 'float64))) #f))))
+
+    ;; --- the lines -----------------------------------------------------
+
+    (defun padded (s width) (if (< (string-length s) width) (padded (string-append " " s) width) s))
+    (defun filled (s width) (if (< (string-length s) width) (filled (string-append s " ") width) s))
+    (defun figure (x places) (if x (fixed x places) "nan"))
+    (defun figures (xs places) (join-with (map (lambda (x) (padded (figure x places) 9)) xs) " "))
+
+    (defun header (ref title)
+      (string-append "  " title ", " (grouped (reference-count ref)) " positions, by |score|: "
+        (join-with (map (lambda (b) (padded (string-append (number->string (car b)) "-" (number->string (cadr b))) 9)) bands) " ")))
+    (defun set-lines (label m extra)
+      (list (string-append "  " (filled label 18) " scale " (figures (car m) 2) "   sign " (figure (list-ref m 3) 3))
+        (string-append "  " (filled "" 18) " rank  " (figures (cadr m) 3) extra)
+        (string-append "  " (filled "" 18) " calib " (figures (caddr m) 2))))
+    (defun every-set (ref lines) (apply append (map (lambda (g) (lines (car g) (lambda (t) (masked-select t (cdr g))))) (hash-map-ref ref 'groups))))
+
+    ;; The comparison network's figures, which do not change: () without one.
+    (defun compare-lines (ref)
+      (let ((compare (hash-map-ref ref 'compare)))
+        (if (not compare) '()
+          (cons (header ref (string-append "reference: compare " (hash-map-ref ref 'compare-name)))
+            (every-set ref (lambda (name in) (set-lines (string-append name " compare") (measures (in compare) (in (hash-map-ref ref 'scores))) "")))))))
+
+    (defun report-lines (ref net constants)
+      (let* ((out (with-no-grad (lambda () (evaluate net constants (hash-map-ref ref 'inputs))))) (own (t* (t* (to-dtype (to-device out "cpu") 'float64) score-scale) (hash-map-ref ref 'white))) (compare (hash-map-ref ref 'compare)))
+        (cons (header ref "reference")
+          (every-set ref
+            (lambda (name in)
+              (let* ((big (if compare (t>= (tabs (in compare)) least-score) #f)) (ratio (if compare (median (t/ (tabs (masked-select (in own) big)) (tabs (masked-select (in compare) big)))) #f)))
+                (set-lines (string-append name " net") (measures (in own) (in (hash-map-ref ref 'scores))) (if ratio (string-append "   |net|/|compare| " (fixed ratio 2)) ""))))))))))

@@ -1,0 +1,42 @@
+;;; trainer/checkpoint.eta -- A run's checkpoints, tiki-N.pt, in PyTorch's own
+;;; format and with train_streaming.py's contents, so that either trainer can
+;;; carry on the other's runs: the weights, Adam's state, the learning rate's
+;;; schedule and the epoch.
+
+(module trainer.checkpoint
+  (import std.core std.collections std.fs std.torch common.core.text domain.runlog)
+  (export new-schedule schedule-rate read-checkpoint restore-schedule restore-optimiser! save-checkpoint!)
+  (begin
+
+    ;; A schedule is (kind lr lr-min length): the epochs of a cosine less one,
+    ;; or those between the drops of a step.
+    (defun new-schedule (kind lr lr-min drop epochs) (list kind lr lr-min (if (string=? kind "cosine") (max 1 (- epochs 1)) drop)))
+    ;; The learning rate of an epoch, counted from 1.
+    (defun schedule-rate (s epoch)
+      (let ((length (list-ref s 3))) (lr-at (car s) (cadr s) (caddr s) length (+ length 1) epoch)))
+
+    (defun read-checkpoint (path)
+      (let ((c (load-pytorch path)))
+        (unless (and (hash-map? c) (hash-map? (hash-map-ref c "model" #f))) (error (string-append path ": not a checkpoint of this trainer")))
+        c))
+
+    ;; The schedule a checkpoint was trained with, its own length included.
+    (defun restore-schedule (checkpoint kind)
+      (let* ((s (hash-map-ref checkpoint "scheduler")) (cosine (if (hash-map-ref s "T_max" #f) #t #f)) (lr (vector-ref (->vector (hash-map-ref s "base_lrs")) 0)))
+        (unless (eq? cosine (string=? kind "cosine")) (error (string-append "the checkpoint was trained with the other --lr-schedule, not " kind)))
+        (if cosine (list kind lr (hash-map-ref s "eta_min") (hash-map-ref s "T_max")) (list kind lr 0 (hash-map-ref s "step_size")))))
+    (defun ->vector (v) (if (vector? v) v (list->vector v)))
+
+    (defun restore-optimiser! (optimiser checkpoint) (set-optim-state-dict! optimiser (hash-map-ref checkpoint "optimiser")))
+
+    (defun save-checkpoint! (path net optimiser schedule epoch)
+      (let* ((state (optim-state-dict optimiser)) (group (vector-ref (hash-map-ref state "param_groups") 0)) (next (schedule-rate schedule (+ epoch 1))) (base (cadr schedule)) (part (string-append path ".part")))
+        (save-pytorch
+          (list (cons "model" (map (lambda (e) (cons (symbol->string (car e)) (detach (cdr e)))) net))
+            (cons "optimiser" (hash-map-assoc state "param_groups" (vector (hash-map-assoc (hash-map-assoc group "initial_lr" base) "lr" next))))
+            (cons "scheduler"
+              (append (if (string=? "cosine" (car schedule)) (list (cons "T_max" (list-ref schedule 3)) (cons "eta_min" (caddr schedule))) (list (cons "step_size" (list-ref schedule 3)) (cons "gamma" 0.1)))
+                (list (cons "base_lrs" (vector base)) (cons "last_epoch" epoch) (cons "verbose" #f) (cons "_step_count" (+ epoch 1)) (cons "_get_lr_called_within_step" #f) (cons "_last_lr" (vector next)))))
+            (cons "epoch" epoch))
+          part)
+        (fs:rename-file part path)))))

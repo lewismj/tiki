@@ -1,0 +1,4 @@
+# Eta: compiled code
+.eta/
+*.etac
+/eta.lock

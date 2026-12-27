@@ -31,7 +31,7 @@ from rich.progress import (
 from tiki_nnue import binary
 from tiki_nnue.data import batch_tensors, validation_split
 from tiki_nnue.export import export
-from tiki_nnue.model import HIDDEN, TikiNNUE, loss_fn
+from tiki_nnue.model import HIDDEN, THREAT_WIDTH, TikiNNUE, loss_fn
 
 console = Console()
 UPDATE_EVERY = 16       # Batches between progress updates (each waits for the GPU to catch up).
@@ -51,9 +51,10 @@ class Batches:
     """Batches of 'records' (binary.RECORD) at 'indices', as tensors on 'device' for the model and
     loss_fn. The features are computed on the device."""
 
-    def __init__(self, records, indices, batch_size, device, rng=None):
-        """Shuffled each pass if an 'rng' (numpy Generator) is given."""
+    def __init__(self, records, indices, batch_size, device, rng=None, threats=False):
+        """Shuffled each pass if an 'rng' (numpy Generator) is given. 'threats': with the threat features."""
         self.records, self.indices, self.batch_size, self.device, self.rng = records, indices, batch_size, device, rng
+        self.threats = threats
 
     def __len__(self):
         return -(-len(self.indices) // self.batch_size)
@@ -61,7 +62,7 @@ class Batches:
     def __iter__(self):
         order = self.rng.permutation(self.indices) if self.rng is not None else self.indices
         for start in range(0, len(order), self.batch_size):
-            yield batch_tensors(self.records[order[start:start + self.batch_size]], self.device)
+            yield batch_tensors(self.records[order[start:start + self.batch_size]], self.device, self.threats)
 
 
 def add_schedule_arguments(parser):
@@ -89,9 +90,12 @@ def add_model_arguments(parser):
     parser.add_argument("--factoriser", action="store_true",
                         help="train shared rows for each piece and square across the king buckets as well "
                              "(added into the buckets' rows on export; the engine is unchanged)")
+    parser.add_argument("--threats", action="store_true",
+                        help="add the threat features (network format version 11); --init from a checkpoint "
+                             "without them starts them at zero")
 
 
-def load_model(model, state, args, parser):
+def load_model(model, state, args, parser, allow_new_threats=False):
     """Restores a checkpoint's weights, which must have the same --factoriser setting, and be of this
     architecture (pairwise inputs and two hidden layers, format version 9)."""
     if "l1.weight" not in state or "l1_shared.weight" not in state:
@@ -106,6 +110,15 @@ def load_model(model, state, args, parser):
                      "it can't be resumed with these settings")
     if ("factor.weight" in state) != args.factoriser:
         parser.error(f"the checkpoint was trained {'with' if 'factor.weight' in state else 'without'} --factoriser")
+    if "threat.weight" in state and not model.threats:
+        parser.error("the checkpoint was trained with --threats")
+    if "threat.weight" in state and state["threat.weight"].shape[1] != THREAT_WIDTH:
+        parser.error(f"the checkpoint's threat rows are {state['threat.weight'].shape[1]} wide, this trainer's "
+                     f"{THREAT_WIDTH}")
+    if "threat.weight" not in state and model.threats:
+        if not allow_new_threats:
+            parser.error("the checkpoint was trained without --threats (start a threat model from it with --init)")
+        state = dict(state, **{"threat.weight": model.threat.weight.detach().clone()})     # Zero, as made.
     model.load_state_dict(state)
 
 
@@ -113,7 +126,7 @@ def init_model(model, path, args, parser, device="cpu"):
     """Starts from a checkpoint's weights only (--init, for fine-tuning): the optimiser, schedule and epoch
     start afresh, with this run's --lr and schedule. The same checks as load_model."""
     checkpoint = torch.load(path, map_location=device)
-    load_model(model, checkpoint["model"], args, parser)
+    load_model(model, checkpoint["model"], args, parser, allow_new_threats=True)
     return checkpoint.get("epoch")
 
 
@@ -186,8 +199,8 @@ def run_epoch(model, batches, device, wdl, optimiser=None, progress=None, task=N
         return mean, rate
 
     with torch.set_grad_enabled(optimiser is not None):
-        for stm_indices, stm_offsets, nstm_indices, nstm_offsets, bucket, score, result in batches:
-            output = model(stm_indices, stm_offsets, nstm_indices, nstm_offsets, bucket)
+        for stm_indices, stm_offsets, nstm_indices, nstm_offsets, bucket, score, result, *threats in batches:
+            output = model(stm_indices, stm_offsets, nstm_indices, nstm_offsets, bucket, *threats)
             loss = loss_fn(output, score, result, wdl, power)
             if optimiser is not None:
                 optimiser.zero_grad(set_to_none=True)
@@ -254,13 +267,13 @@ def main():
         records = binary.load(paths, lambda size: progress.update(task, advance=size))
     # Held out in blocks of consecutive positions, so validation is games the network never sees.
     training, validation = validation_split(len(records), args.validation, rng)
-    train_batches = Batches(records, training, args.batch_size, args.device, rng)
-    validation_batches = Batches(records, validation, args.batch_size, args.device)
+    train_batches = Batches(records, training, args.batch_size, args.device, rng, threats=args.threats)
+    validation_batches = Batches(records, validation, args.batch_size, args.device, threats=args.threats)
     summary = f"{len(training):,} training positions, {len(validation):,} validation (whole games)"
     console.print(summary)
     log(summary)
 
-    model = TikiNNUE(hidden=args.hidden, factoriser=args.factoriser).to(args.device)
+    model = TikiNNUE(hidden=args.hidden, factoriser=args.factoriser, threats=args.threats).to(args.device)
     optimiser = torch.optim.Adam(model.parameters(), lr=args.lr)
     scheduler = make_scheduler(optimiser, args)
     first_epoch = 1

@@ -1,0 +1,44 @@
+;;; ui/help.eta -- Panel help: help/<section>/<name>.md, the markdown a
+;;; panel's ⓘ drawer shows.
+;;;
+;;;   (ui:panel 'title "Plan" 'info (help-in "train" "plan") ...)
+;;;
+;;; The app's root is found from this module's own source file
+;;; (<root>/src/ui/help.eta), so it is right wherever the app runs from. A
+;;; missing file just means no help.
+
+(module ui.help
+  (import std.core std.collections std.fs std.io)
+  (export help-in)
+  (begin
+
+    ;; A file's whole text.
+    (defun read-text (path)
+      (let ((in (open-input-file path)) (out (open-output-string)))
+        (let loop ()
+          (let ((ch (read-char in)))
+            (if (eq? ch #f)
+              (begin (close-port in) (get-output-string out))
+              (begin (write-char ch out) (loop)))))))
+
+    ;; The folder `up` levels above a module's source file, or #f.
+    (defun above (name up)
+      (let ((src (fs:module-source-path name)))
+        (and src (fs:path-normalize (apply fs:path-join (cons src (map (lambda (_) "..") (iota up))))))))
+
+    ;; The app's root: the folder holding src/ and help/.
+    (define root (above 'ui.help 3))
+
+    ;; Help markdown is read once per file and kept.
+    (define cache (vector (hash-map)))
+
+    ;; The markdown for a panel's 'info: help/<section>/<name>.md, or #f.
+    (defun help-in (section name)
+      (let* ((path (and root (fs:path-join root "help" section (string-append name ".md"))))
+             (hit (if path (hash-map-ref (vector-ref cache 0) path 'missing) #f)))
+        (cond ((not path) #f)
+          ((not (eq? hit 'missing)) hit)
+          (else
+            (let ((text (and (file-exists? path) (read-text path))))
+              (vector-set! cache 0 (hash-map-assoc (vector-ref cache 0) path text))
+              text)))))))

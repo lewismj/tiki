@@ -153,9 +153,10 @@ class TrainingStream:
     Each pass yields about ceil(pass_count / batch_size) batches (exactly, without shares), the last
     one possibly short."""
 
-    def __init__(self, data, batch_size, device, buffer, rng):
+    def __init__(self, data, batch_size, device, buffer, rng, threats=False):
         self.data, self.batch_size, self.device, self.rng = data, batch_size, device, rng
         self.buffer = max(buffer, batch_size)
+        self.threats = threats
 
     def passes(self):
         return -(-self.data.pass_count // self.batch_size)
@@ -197,7 +198,7 @@ class TrainingStream:
             left = records[whole:]
 
     def __iter__(self):
-        return (batch_tensors(records, self.device) for records in self.record_batches())
+        return (batch_tensors(records, self.device, self.threats) for records in self.record_batches())
 
 
 class Epoch:
@@ -218,8 +219,9 @@ class ValidationBatches:
     """The validation records, read in order, or the first 'limit' of them in a fixed random order of
     their ranges, as batches."""
 
-    def __init__(self, data, batch_size, device, limit=0, seed=0):
+    def __init__(self, data, batch_size, device, limit=0, seed=0, threats=False):
         self.data, self.batch_size, self.device = data, batch_size, device
+        self.threats = threats
         ranges = list(data.validation)
         if limit and data.validation_count > limit:
             rng = np.random.default_rng(seed)
@@ -254,4 +256,4 @@ class ValidationBatches:
             yield left
 
     def __iter__(self):
-        return (batch_tensors(records, self.device) for records in self.record_batches())
+        return (batch_tensors(records, self.device, self.threats) for records in self.record_batches())

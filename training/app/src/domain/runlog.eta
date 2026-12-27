@@ -1,0 +1,171 @@
+;;; domain/runlog.eta -- What a run's train.log says: the options it was
+;;; started with, its losses by epoch, how far it is, and its check against
+;;; Stockfish's scores (tiki_nnue/reference.py).
+;;;
+;;; The trainer appends to the log. A new run in the same folder (its epoch 1
+;;; starting) replaces what came before, and a resumed one the epochs it trains
+;;; again. A start that never reached an epoch changes nothing.
+
+(module domain.runlog
+  (import std.core std.collections std.regex common.core.text domain.literal)
+  (export read-runlog run-epochs run-last-epoch run-best run-total-epochs run-fraction run-epoch-seconds run-seconds-left
+    config-of run-positions-per-epoch run-metric bands lr-at)
+  (begin
+
+    ;; How reference.py groups the reference positions, by |score|.
+    (define bands '("0-50" "50-150" "150-300" "300-1000"))
+
+    ;; Read a log's lines into an alist:
+    ;;   config     the options, an alist with string keys, or #f
+    ;;   started    when the run (or its last resumption) began, as the log has it
+    ;;   changed    the time of the last line
+    ;;   files, training, validation   the data: files and positions
+    ;;   batches    in an epoch
+    ;;   origin     (init path) or (resume path epoch), or #f
+    ;;   epochs     newest first: (epoch train validation mse lr seconds)
+    ;;   epoch, lr  the epoch being trained, or #f before the first
+    ;;   batch      (done of loss rate) of that epoch, or #f before its first report
+    ;;   losses     the training loss as it goes, newest first: (epochs-done loss)
+    ;;   rates      newest first: (epochs-done positions-a-second)
+    ;;   compare    the comparison network's check: (set ...) as below, or ()
+    ;;   checks     newest first: (epoch set ...), a set being
+    ;;              (name scale rank calib sign ratio), the first three a number
+    ;;              or #f for each band
+    ;;   finished   whether it ended by itself
+    (defun read-runlog (lines)
+      (let ((h (foldl read-line-of (hash-map 'epochs '() 'losses '() 'rates '() 'compare '() 'checks '()) lines)))
+        (map (lambda (key) (cons key (hash-map-ref h key #f)))
+          '(config started changed files training validation batches origin epochs epoch lr batch losses rates compare checks finished))))
+
+    (defun put (h . pairs)
+      (let loop ((h h) (p pairs)) (if (null? p) h (loop (hash-map-assoc h (car p) (cadr p)) (cdr (cdr p))))))
+
+    (defun group (m i) (or (regex-match-group m i) ""))
+    (defun num (m i) (number-of (regex:replace "," (group m i) "")))
+
+    (defun read-line-of (h line)
+      (if (and (> (string-length line) 20) (regex:search "^\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d " line))
+        (let ((h (put h 'changed (substring line 0 19))) (text (substring line 20 (string-length line))))
+          (cond ((starts-with? text "epoch ") (epoch-line h text))
+            ((starts-with? text "  ") (check-line h text))
+            (else (other-line h (substring line 0 19) text))))
+        h))
+
+    (defun other-line (h stamp text)
+      (let ((m (regex:search "^start(?: \\(streaming\\))?: (\\{.*\\})\\s*$" text)))
+        (if m
+          ;; Kept aside until it reaches an epoch.
+          (put h 'next (list stamp (let ((c (catch (cons 'ok (read-literal (group m 1)))))) (if (and (pair? c) (eq? 'ok (car c))) (cdr c) #f))) 'next-origin #f 'next-compare '())
+          (cond
+            ((starts-with? text "finished") (put h 'finished #t))
+            ((regex:search "^(?:(\\d+) file\\(s\\): )?([\\d,]+) training positions, ([\\d,]+) validation" text)
+             (let ((m (regex:search "^(?:(\\d+) file\\(s\\): )?([\\d,]+) training positions, ([\\d,]+) validation" text)))
+               (put h 'files (num m 1) 'training (num m 2) 'validation (num m 3))))
+            ((regex:search "^([\\d,]+) batches of ([\\d,]+) per epoch" text) (put h 'batches (num (regex:search "^([\\d,]+) batches" text) 1)))
+            ((regex:search "^resumed from (.*) at epoch (\\d+)" text)
+             (let ((m (regex:search "^resumed from (.*) at epoch (\\d+)" text))) (put h 'next-origin (list 'resume (group m 1) (num m 2)))))
+            ((regex:search "^initialised from (.*) \\(its epoch" text)
+             (put h 'next-origin (list 'init (group (regex:search "^initialised from (.*) \\(its epoch" text) 1))))
+            (else h)))))
+
+    (defun before (n rows) (filter (lambda (r) (< (car r) n)) rows))
+
+    ;; An epoch begins. The first after a start says that the start worked.
+    (defun begin-epoch (h n lr)
+      (let* ((next (hash-map-ref h 'next #f))
+             (h (if next
+                  (put h 'config (cadr next) 'started (car next) 'origin (hash-map-ref h 'next-origin #f) 'compare (hash-map-ref h 'next-compare '()) 'next #f)
+                  h)))
+        (put h 'epoch n 'lr lr 'batch #f 'finished #f
+          'losses (filter (lambda (r) (<= (car r) (- n 1))) (hash-map-ref h 'losses))
+          'epochs (before n (hash-map-ref h 'epochs)) 'checks (before n (hash-map-ref h 'checks))
+          ;; A rate is placed by the epochs done by then, so epoch n's lie above n - 1.
+          'rates (filter (lambda (r) (<= (car r) (- n 1))) (hash-map-ref h 'rates)))))
+
+    (define report "^epoch (\\d+) train: batch (\\d+)/(\\d+), loss (\\S+), ([\\d,]+) positions/s")
+    (define result "^epoch (\\d+): train (\\S+), validation ([^\\s,]+)(?: \\(MSE (\\S+)\\))?, lr (\\S+), (\\d+)s")
+
+    (defun epoch-line (h text)
+      (let ((m (regex:search report text)))
+        (if m
+          (let* ((part (/ (num m 2) (* 1.0 (max 1 (num m 3))))) (loss (num m 4)))
+            (put h 'batch (list (num m 2) (num m 3) loss (num m 5))
+              'losses (cons (list (+ (- (num m 1) 1) part) loss) (hash-map-ref h 'losses))
+              'rates (cons (list (+ (- (num m 1) 1) part) (num m 5)) (hash-map-ref h 'rates))))
+          (let ((m (regex:search result text)))
+            (if m
+              (put h 'epochs (cons (list (num m 1) (num m 2) (num m 3) (num m 4) (num m 5) (num m 6)) (before (num m 1) (hash-map-ref h 'epochs))))
+              (let ((m (regex:search "^epoch (\\d+): started, lr (\\S+)" text))) (if m (begin-epoch h (num m 1) (num m 2)) h)))))))
+
+    ;; The check's lines: a heading, then three for each set of positions, the
+    ;; first with its name ("all net", "lichess compare").
+    (defun check-line (h text)
+      (let ((m (regex:search "^\\s+(?:(\\S+) (net|compare)\\s+)?(scale|rank|calib)\\s+(\\S+)\\s+(\\S+)\\s+(\\S+)\\s+(\\S+)(?:\\s+sign (\\S+))?(?:\\s+\\S+ (\\S+))?\\s*$" text)))
+        (if (not m)
+          (cond ((regex:search "^\\s+reference: compare" text) (put h 'into 'compare 'next-compare '()))
+            ((regex:search "^\\s+reference, " text)
+             (let ((done (hash-map-ref h 'epochs))) (put h 'into 'checks 'checks (if (null? done) (hash-map-ref h 'checks) (cons (list (car (car done))) (hash-map-ref h 'checks))))))
+            (else h))
+          (let* ((into (hash-map-ref h 'into #f)) (four (map (lambda (i) (number-of (group m i))) '(4 5 6 7)))
+                 (sets (cond ((eq? into 'compare) (hash-map-ref h 'next-compare)) ((and (eq? into 'checks) (pair? (hash-map-ref h 'checks))) (cdr (car (hash-map-ref h 'checks)))) (else '())))
+                 (what (group m 3))
+                 (sets (cond ((string=? what "scale") (append sets (list (list (group m 1) four '() '() (number-of (group m 8)) #f))))
+                         ((null? sets) sets)
+                         (else (append (take (- (length sets) 1) sets) (list (filled (last sets) what four (number-of (group m 9)))))))))
+            (cond ((eq? into 'compare) (put h 'next-compare sets))
+              ((and (eq? into 'checks) (pair? (hash-map-ref h 'checks)))
+               (put h 'checks (cons (cons (car (car (hash-map-ref h 'checks))) sets) (cdr (hash-map-ref h 'checks)))))
+              (else h))))))
+
+    (defun filled (set what four ratio)
+      (if (string=? what "rank")
+        (list (car set) (cadr set) four (list-ref set 3) (list-ref set 4) ratio)
+        (list (car set) (cadr set) (caddr set) four (list-ref set 4) (list-ref set 5))))
+
+    ;; --- what follows from it ------------------------------------------
+
+    (defun config-of (run key) (let ((c (of run 'config))) (and c (assoc-ref key c))))
+
+    ;; Oldest first.
+    (defun run-epochs (run) (reverse (of run 'epochs)))
+    (defun run-last-epoch (run) (if (null? (of run 'epochs)) 0 (car (car (of run 'epochs)))))
+    ;; The epoch with the lowest validation loss, or #f.
+    (defun run-best (run)
+      (foldl (lambda (best e) (if (and (caddr e) (or (not best) (< (caddr e) (caddr best)))) e best)) #f (run-epochs run)))
+    (defun run-total-epochs (run) (max 1 (or (config-of run "epochs") 0) (run-last-epoch run)))
+
+    ;; Epochs done, with the part of the one being trained.
+    (defun epochs-done (run)
+      (let ((batch (of run 'batch)) (last (run-last-epoch run)))
+        (if (and batch (of run 'epoch) (> (of run 'epoch) last)) (+ (- (of run 'epoch) 1) (min 1.0 (/ (car batch) (* 1.0 (max 1 (cadr batch)))))) last)))
+    (defun run-fraction (run) (min 1.0 (/ (epochs-done run) (* 1.0 (run-total-epochs run)))))
+
+    (defun run-positions-per-epoch (run)
+      (let ((batches (of run 'batches)) (size (config-of run "batch_size")) (asked (config-of run "epoch_positions")))
+        (cond ((and batches size) (* batches size)) ((and asked (> asked 0)) asked) (else (or (of run 'training) 0)))))
+
+    ;; How long an epoch takes: the mean of the last three, else from the speed
+    ;; reported; #f if neither is known.
+    (defun run-epoch-seconds (run)
+      (let* ((done (filter (lambda (e) (list-ref e 5)) (of run 'epochs))) (recent (take (min 3 (length done)) done)) (batch (of run 'batch)))
+        (cond ((pair? recent) (/ (foldl (lambda (n e) (+ n (list-ref e 5))) 0 recent) (* 1.0 (length recent))))
+          ((and batch (> (or (list-ref batch 3) 0) 0)) (/ (run-positions-per-epoch run) (* 1.0 (list-ref batch 3))))
+          (else #f))))
+
+    ;; Seconds of training left as (this-epoch . the-run), counted from the
+    ;; log's last line; #f if unknown.
+    (defun run-seconds-left (run)
+      (let ((each (run-epoch-seconds run)) (done (epochs-done run)))
+        (and each
+          (cons (* each (- 1.0 (- done (floor done)))) (* each (max 0 (- (run-total-epochs run) done)))))))
+
+    ;; A measure ('scale, 'rank or 'calib) of one set in a check, by band.
+    (defun run-metric (sets name what)
+      (let ((set (filter (lambda (s) (string=? name (car s))) sets)))
+        (and (pair? set) (list-ref (car set) (case what ((scale) 1) ((rank) 2) (else 3))))))
+
+    ;; The learning rate of an epoch, as train.py's make_scheduler has it.
+    (defun lr-at (schedule lr lr-min drop epochs epoch)
+      (if (string=? schedule "cosine")
+        (+ lr-min (* (- lr lr-min) 0.5 (+ 1.0 (cos (/ (* 3.141592653589793 (- epoch 1)) (max 1 (- epochs 1)))))))
+        (* lr (pow 0.1 (floor (/ (- epoch 1) drop))))))))
