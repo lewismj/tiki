@@ -38,7 +38,7 @@ void test_quiet_history_new_search();
 void test_lmr_tables_match_formula();
 void test_lmr_reduction_terms();
 void test_move_loop_pruning_thresholds();
-void test_ref_see_pins_and_values();
+void test_see_ge_pins();
 void test_ref_capture_class();
 void test_killer_and_counter_scores();
 void test_prior_counter_move_bonus();

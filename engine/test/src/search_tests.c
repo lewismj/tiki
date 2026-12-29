@@ -11,7 +11,7 @@
 #include "../../core/src/uci.h"
 #include "../../core/src/bench.h"
 #include "../../core/src/see.h"
-#include "../../core/src/ref_see.h"
+#include "../../core/src/see.h"
 #include "../../core/src/tune.h"
 
 
@@ -201,10 +201,10 @@ void test_threat_terms_in_quiet_order() {
     setup_position("4k3/8/p7/4p3/3N4/2N5/8/4K3 w - - 0 1", &board, &search_state, &limits, 1);
     const quiet_ctx_t qc = test_ctx(&search_state, &board);
     const move_t escape = parse_move("d4f3", &board), enter = parse_move("c3b5", &board), plain = parse_move("c3e2", &board);
-    TEST_ASSERT_EQUAL_INT(quiet_order_score(&qc, plain) + THREAT_ESCAPE_MINOR -
+    TEST_ASSERT_EQUAL_INT(quiet_order_score(&qc, plain) + THREAT_SQUARE -
                           (*main_history_entry(&qc, plain) - *main_history_entry(&qc, escape)),
                           quiet_order_score(&qc, escape));
-    TEST_ASSERT_TRUE(quiet_order_score(&qc, enter) < quiet_order_score(&qc, plain) - THREAT_ENTER_MINOR / 2);
+    TEST_ASSERT_TRUE(quiet_order_score(&qc, enter) < quiet_order_score(&qc, plain) - THREAT_SQUARE / 2);
     TEST_ASSERT_TRUE(qc.threats.pawns & (1ULL << d4));
 }
 
@@ -301,18 +301,26 @@ void test_move_loop_pruning_thresholds() {
     TEST_ASSERT_EQUAL_INT(1, lmr_depth_estimate(2, 40, true));
 }
 
-void test_ref_see_pins_and_values() {
+void test_see_ge_pins() {
     board_t board;
     /* Rxe6: the e6 knight's defender d7 is pinned to e8 by b5, so it doesn't recapture: a knight won. */
     parse_fen("4k3/3p4/4n3/1B6/8/8/8/4R1K1 w - - 0 1", &board);
-    TEST_ASSERT_TRUE(see_ge_ref(&board, parse_move("e1e6", &board), 0));
+    TEST_ASSERT_TRUE(see_ge_pins(&board, parse_move("e1e6", &board), 0));
     /* Without the pin the pawn recaptures: rook for knight. */
     parse_fen("4k3/3p4/4n3/8/8/8/8/4R1K1 w - - 0 1", &board);
-    TEST_ASSERT_FALSE(see_ge_ref(&board, parse_move("e1e6", &board), 0));
-    /* Bishop for knight is even at see_ge_ref's values (300 each), losing at see.h's (330 vs 320). */
+    TEST_ASSERT_FALSE(see_ge_pins(&board, parse_move("e1e6", &board), 0));
+    /* Bishop for knight is even at see_ge_pins' values (300 each), losing at see's (330 vs 320). */
     parse_fen("4k3/3p4/4n3/8/2B5/8/8/6K1 w - - 0 1", &board);
-    TEST_ASSERT_TRUE(see_ge_ref(&board, parse_move("c4e6", &board), 0));
+    TEST_ASSERT_TRUE(see_ge_pins(&board, parse_move("c4e6", &board), 0));
     TEST_ASSERT_FALSE(see_ge(&board, parse_move("c4e6", &board), 0));
+    /* The queen on a5 pins the knight on c3, so ...Nxe4 wins the pawn, whatever stands on a1 or e5. */
+    parse_fen("r1b1kb1r/pp1ppppp/2n2n2/q2P4/2P5/2N5/PP2PPPP/R1BQKBNR w KQkq - 0 1", &board);
+    TEST_ASSERT_FALSE(see_ge_pins(&board, parse_move("e2e4", &board), 0));
+    TEST_ASSERT_FALSE(see_ge_pins(&board, parse_move("e2e4", &board), -99));
+    TEST_ASSERT_TRUE(see_ge_pins(&board, parse_move("e2e4", &board), -100));
+    /* With a bishop on d2 it isn't pinned, and the pawn is defended. */
+    parse_fen("r1b1kb1r/pp1ppppp/2n2n2/q2P4/2P5/2N5/PP1BPPPP/R2QKBNR w KQkq - 0 1", &board);
+    TEST_ASSERT_TRUE(see_ge_pins(&board, parse_move("e2e4", &board), 0));
 }
 
 void test_ref_capture_class() {

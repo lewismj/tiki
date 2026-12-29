@@ -141,4 +141,100 @@ static inline_always bool see_ge(const board_t* board, move_t move, int threshol
     return result;
 }
 
+/* Piece values (P, N, B, R, Q, K) of the pruning test below. The king's is 0: a king move is legal, so nothing
+ * takes it back. */
+static const int prune_values[6] = { 100, 300, 300, 500, 900, 0 };
+
+/**
+ * The pieces of 'side' that shield their king from exactly one enemy slider with 'occupancy' (the sliders go to
+ * 'pinners'). A slider on 'target' is left out, the exchange takes it first.
+ */
+static inline_always bitboard shielding_pieces(const board_t* board, colour side, bitboard occupancy, square target,
+                                               bitboard* pinners) {
+    const int enemy = side == white ? p : P;                /* The enemy's pawn, its other pieces follow. */
+    const square king = trailing_zero_count(board->pieces[side == white ? K : k]);
+    const bitboard enemies = occupancy & ~(1ULL << target);
+    const bitboard queens = board->pieces[enemy + 4];
+    bitboard shields = 0;
+    *pinners = 0;
+    for (int straight = 0; straight < 2; straight++) {
+        const bitboard sliders = (queens | board->pieces[enemy + (straight ? 3 : 2)]) & enemies;
+#define KING_LINES(occ) (straight ? rook_attack(king, occ) : bishop_attack(king, occ))
+        if (!(KING_LINES(0ULL) & sliders)) continue;
+        const bitboard seen = KING_LINES(occupancy);
+        bitboard nearest = seen & occupancy & board->occupancy[side];
+        /* Without the king's nearest pieces: any slider that comes into view is behind one of them. */
+        if (!(KING_LINES(occupancy ^ nearest) & sliders & ~seen)) continue;
+        while (nearest) {
+            const bitboard shield = nearest & -nearest;
+            nearest ^= shield;
+            const bitboard behind = KING_LINES(occupancy ^ shield) & sliders & ~seen;
+            if (behind) {
+                shields |= shield;
+                *pinners |= behind;
+            }
+        }
+#undef KING_LINES
+    }
+    return shields;
+}
+
+/**
+ * see_ge for the pruning decisions of the search (move loop, reductions, quiescence), with prune_values and pins:
+ * a side's pinned pieces don't recapture while a slider pinning them is on the board. The pins are those of the
+ * position after the move, found when the side first has a recapture. A promotion counts as a pawn move, a pawn
+ * taken en passant still blocks its lines, and a king's recapture ends the exchange.
+ */
+static inline_always bool see_ge_pins(const board_t* board, move_t move, int threshold) {
+    const square target = get_target_square(move);
+
+    int swap = -threshold;
+    if (get_enpassant_flag(move)) {
+        swap += prune_values[0];
+    } else if (get_capture_flag(move)) {
+        swap += prune_values[piece_on(board, target, board->side ^ 1) % 6];
+    }
+    if (swap < 0) return false;
+    swap = prune_values[get_piece_moved(move) % 6] - swap;
+    if (swap <= 0) return true;
+
+    const bitboard after_move = (board->occupancy[both] ^ (1ULL << get_source_square(move))) | (1ULL << target);
+    const bitboard diagonal = board->pieces[B] | board->pieces[b] | board->pieces[Q] | board->pieces[q];
+    const bitboard straight = board->pieces[R] | board->pieces[r] | board->pieces[Q] | board->pieces[q];
+    bitboard occupancy = after_move;
+    bitboard attackers = attackers_to(board, target, occupancy);
+    bitboard shields[2], pinners[2];
+    bool pins_known[2] = { false, false };
+
+    colour side = board->side;
+    bool result = true;
+    while (true) {
+        side ^= 1;
+        attackers &= occupancy;
+        bitboard own = attackers & board->occupancy[side];
+        if (!own) break;
+        if (!pins_known[side]) {
+            shields[side] = shielding_pieces(board, side, after_move, target, &pinners[side]);
+            pins_known[side] = true;
+        }
+        if (pinners[side] & occupancy) own &= ~shields[side];
+        if (!own) break;
+        result = !result;
+
+        const int* pieces = side == white ? white_pieces : black_pieces;
+        int i = 0;
+        bitboard candidates;
+        while (!(candidates = own & board->pieces[pieces[i]])) i++;
+        if (i == 5) return attackers & board->occupancy[side ^ 1] ? !result : result;
+
+        swap = prune_values[i] - swap;
+        if (swap < (int) result) break;
+
+        occupancy ^= candidates & -candidates;
+        if (i == 0 || i == 2 || i == 4) attackers |= bishop_attack(target, occupancy) & diagonal;
+        if (i == 3 || i == 4) attackers |= rook_attack(target, occupancy) & straight;
+    }
+    return result;
+}
+
 #endif

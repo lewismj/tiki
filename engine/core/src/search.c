@@ -9,7 +9,6 @@
 #include "transposition.h"
 #include "see.h"
 #include "syzygy.h"
-#include "ref_see.h"
 
 quiet_history_t main_quiet_history;
 corr_history_t main_corr_history;
@@ -652,7 +651,7 @@ int futility_margin(int lmr_depth, int stat) {
 
 /**
  * A capture's or promotion's class for the reductions and qsearch: 2 winning (attacker type below the
- * victim's), 1 good (same type, or see_ge_ref >= 0), 0 losing; a promotion without a capture, and any
+ * victim's), 1 good (same type, or see_ge_pins >= 0), 0 losing; a promotion without a capture, and any
  * underpromotion, is below the good captures (0).
  */
 int ref_capture_class(const board_t* board, move_t mv) {
@@ -661,7 +660,7 @@ int ref_capture_class(const board_t* board, move_t mv) {
     const int attacker = get_piece_moved(mv) % 6;
     const int victim = get_enpassant_flag(mv) ? 0 : captured_type(board, mv);
     if (attacker < victim) return 2;
-    return attacker == victim || see_ge_ref(board, mv, 0) ? 1 : 0;
+    return attacker == victim || see_ge_pins(board, mv, 0) ? 1 : 0;
 }
 
 /**
@@ -989,7 +988,7 @@ static int quiescence_node(int alpha, int beta, board_t* board, search_state_t* 
             if (has_pieces && !in_check) {
                 /* Futility: a capture that can't reach alpha, unless it wins material or recaptures. */
                 if (get_capture_flag(mv) && futility_base > -TB_WIN_MIN && futility_base <= alpha &&
-                    get_target_square(mv) != prev_target && !see_ge_ref(board, mv, 1)) {
+                    get_target_square(mv) != prev_target && !see_ge_pins(board, mv, 1)) {
 #ifdef TIKI_VERIFY
                     if (verify_take(vf_qs_futility, 0)) verify_qmove(vf_qs_futility, mv, alpha, eval, board, search_state, limits);
 #endif
@@ -997,7 +996,7 @@ static int quiescence_node(int alpha, int beta, board_t* board, search_state_t* 
                     continue;
                 }
                 /* A promotion (not the TT move) that loses the pawn ends the moves. */
-                if (!get_capture_flag(mv) && mv != tt_move && !see_ge_ref(board, mv, 0)) break;
+                if (!get_capture_flag(mv) && mv != tt_move && !see_ge_pins(board, mv, 0)) break;
             }
         }
 
@@ -1906,12 +1905,12 @@ static int negamax_node(int alpha,
                     }
                 }
             }
-            /* SEE pruning (see_ge_ref), only for a move to a square the opponent attacks. */
+            /* SEE pruning (see_ge_pins), only for a move to a square the opponent attacks. */
             if ((qc.threats.all >> get_target_square(mv)) & 1) {
                 const bool see_prune = is_capture ?
                     depth <= SEE_CAPTURE_DEPTH && ref_capture_class(board, mv) == 0 &&
-                        !see_ge_ref(board, mv, -SEE_CAPTURE_MULT * depth) :
-                    depth <= SEE_QUIET_DEPTH && !see_ge_ref(board, mv, -SEE_QUIET_MULT * lmr_depth - stat / SEE_QUIET_STAT_DIV);
+                        !see_ge_pins(board, mv, -SEE_CAPTURE_MULT * depth) :
+                    depth <= SEE_QUIET_DEPTH && !see_ge_pins(board, mv, -SEE_QUIET_MULT * lmr_depth - stat / SEE_QUIET_STAT_DIV);
                 if (see_prune) {
 #ifdef TIKI_VERIFY
                     if (verify_take(vf_see, depth))

@@ -74,16 +74,10 @@ enum {
     PRIOR_CMH_CAP_DEFAULT = PRIOR_CMH_CAP,
     PRIOR_CMH_SCALE_DEFAULT = PRIOR_CMH_SCALE,
     PRIOR_CMH_BIAS_DEFAULT = PRIOR_CMH_BIAS,
-    PAWN_HIST_WEIGHT_DEFAULT = PAWN_HIST_WEIGHT,
     CONT_ORDER_WEIGHT_2_DEFAULT = CONT_ORDER_WEIGHT_2,
     CONT_ORDER_WEIGHT_4_DEFAULT = CONT_ORDER_WEIGHT_4,
     CONT_ORDER_WEIGHT_6_DEFAULT = CONT_ORDER_WEIGHT_6,
-    THREAT_ESCAPE_MINOR_DEFAULT = THREAT_ESCAPE_MINOR,
-    THREAT_ENTER_MINOR_DEFAULT = THREAT_ENTER_MINOR,
-    THREAT_ESCAPE_ROOK_DEFAULT = THREAT_ESCAPE_ROOK,
-    THREAT_ENTER_ROOK_DEFAULT = THREAT_ENTER_ROOK,
-    THREAT_ESCAPE_QUEEN_DEFAULT = THREAT_ESCAPE_QUEEN,
-    THREAT_ENTER_QUEEN_DEFAULT = THREAT_ENTER_QUEEN,
+    THREAT_SQUARE_DEFAULT = THREAT_SQUARE,
     NODE_CACHE_BONUS_DEFAULT = NODE_CACHE_BONUS,
     LMR_MIN_DEPTH_DEFAULT = LMR_MIN_DEPTH,
     LMR_QUIET_SCALE_DEFAULT = LMR_QUIET_SCALE,
@@ -194,16 +188,10 @@ extern int tune_cont_update_weight_6;
 extern int tune_prior_cmh_cap;
 extern int tune_prior_cmh_scale;
 extern int tune_prior_cmh_bias;
-extern int tune_pawn_hist_weight;
 extern int tune_cont_order_weight_2;
 extern int tune_cont_order_weight_4;
 extern int tune_cont_order_weight_6;
-extern int tune_threat_escape_minor;
-extern int tune_threat_enter_minor;
-extern int tune_threat_escape_rook;
-extern int tune_threat_enter_rook;
-extern int tune_threat_escape_queen;
-extern int tune_threat_enter_queen;
+extern int tune_threat_square;
 extern int tune_node_cache_bonus;
 extern int tune_lmr_min_depth;
 extern int tune_lmr_quiet_scale;
@@ -313,16 +301,10 @@ extern int tune_probcut_improving;
 #undef PRIOR_CMH_CAP
 #undef PRIOR_CMH_SCALE
 #undef PRIOR_CMH_BIAS
-#undef PAWN_HIST_WEIGHT
 #undef CONT_ORDER_WEIGHT_2
 #undef CONT_ORDER_WEIGHT_4
 #undef CONT_ORDER_WEIGHT_6
-#undef THREAT_ESCAPE_MINOR
-#undef THREAT_ENTER_MINOR
-#undef THREAT_ESCAPE_ROOK
-#undef THREAT_ENTER_ROOK
-#undef THREAT_ESCAPE_QUEEN
-#undef THREAT_ENTER_QUEEN
+#undef THREAT_SQUARE
 #undef NODE_CACHE_BONUS
 #undef LMR_MIN_DEPTH
 #undef LMR_QUIET_SCALE
@@ -431,16 +413,10 @@ extern int tune_probcut_improving;
 #define PRIOR_CMH_CAP tune_prior_cmh_cap
 #define PRIOR_CMH_SCALE tune_prior_cmh_scale
 #define PRIOR_CMH_BIAS tune_prior_cmh_bias
-#define PAWN_HIST_WEIGHT tune_pawn_hist_weight
 #define CONT_ORDER_WEIGHT_2 tune_cont_order_weight_2
 #define CONT_ORDER_WEIGHT_4 tune_cont_order_weight_4
 #define CONT_ORDER_WEIGHT_6 tune_cont_order_weight_6
-#define THREAT_ESCAPE_MINOR tune_threat_escape_minor
-#define THREAT_ENTER_MINOR tune_threat_enter_minor
-#define THREAT_ESCAPE_ROOK tune_threat_escape_rook
-#define THREAT_ENTER_ROOK tune_threat_enter_rook
-#define THREAT_ESCAPE_QUEEN tune_threat_escape_queen
-#define THREAT_ENTER_QUEEN tune_threat_enter_queen
+#define THREAT_SQUARE tune_threat_square
 #define NODE_CACHE_BONUS tune_node_cache_bonus
 #define LMR_MIN_DEPTH tune_lmr_min_depth
 #define LMR_QUIET_SCALE tune_lmr_quiet_scale

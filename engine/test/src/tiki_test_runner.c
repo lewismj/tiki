@@ -158,7 +158,7 @@ int main(int argc, char* argv[]) {
     RUN_TEST(test_lmr_tables_match_formula);
     RUN_TEST(test_lmr_reduction_terms);
     RUN_TEST(test_move_loop_pruning_thresholds);
-    RUN_TEST(test_ref_see_pins_and_values);
+    RUN_TEST(test_see_ge_pins);
     RUN_TEST(test_ref_capture_class);
     RUN_TEST(test_killer_and_counter_scores);
     RUN_TEST(test_prior_counter_move_bonus);

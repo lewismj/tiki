@@ -40,16 +40,10 @@ int tune_cont_update_weight_6 = CONT_UPDATE_WEIGHT_6_DEFAULT;
 int tune_prior_cmh_cap = PRIOR_CMH_CAP_DEFAULT;
 int tune_prior_cmh_scale = PRIOR_CMH_SCALE_DEFAULT;
 int tune_prior_cmh_bias = PRIOR_CMH_BIAS_DEFAULT;
-int tune_pawn_hist_weight = PAWN_HIST_WEIGHT_DEFAULT;
 int tune_cont_order_weight_2 = CONT_ORDER_WEIGHT_2_DEFAULT;
 int tune_cont_order_weight_4 = CONT_ORDER_WEIGHT_4_DEFAULT;
 int tune_cont_order_weight_6 = CONT_ORDER_WEIGHT_6_DEFAULT;
-int tune_threat_escape_minor = THREAT_ESCAPE_MINOR_DEFAULT;
-int tune_threat_enter_minor = THREAT_ENTER_MINOR_DEFAULT;
-int tune_threat_escape_rook = THREAT_ESCAPE_ROOK_DEFAULT;
-int tune_threat_enter_rook = THREAT_ENTER_ROOK_DEFAULT;
-int tune_threat_escape_queen = THREAT_ESCAPE_QUEEN_DEFAULT;
-int tune_threat_enter_queen = THREAT_ENTER_QUEEN_DEFAULT;
+int tune_threat_square = THREAT_SQUARE_DEFAULT;
 int tune_node_cache_bonus = NODE_CACHE_BONUS_DEFAULT;
 int tune_lmr_min_depth = LMR_MIN_DEPTH_DEFAULT;
 int tune_lmr_quiet_scale = LMR_QUIET_SCALE_DEFAULT;
@@ -162,16 +156,10 @@ const tunable_t tunables[] = {
     { "PRIOR_CMH_CAP", &tune_prior_cmh_cap, 400, 2400, 100.0, 0.002 },
     { "PRIOR_CMH_SCALE", &tune_prior_cmh_scale, 20, 240, 11.0, 0.002 },
     { "PRIOR_CMH_BIAS", &tune_prior_cmh_bias, 0, 200, 10.0, 0.002 },
-    { "PAWN_HIST_WEIGHT", &tune_pawn_hist_weight, 0, 2048, 102.4, 0.002 },
     { "CONT_ORDER_WEIGHT_2", &tune_cont_order_weight_2, 1, 2048, 102.3, 0.002 },
     { "CONT_ORDER_WEIGHT_4", &tune_cont_order_weight_4, 1, 1024, 51.1, 0.002 },
     { "CONT_ORDER_WEIGHT_6", &tune_cont_order_weight_6, 1, 1024, 51.1, 0.002 },
-    { "THREAT_ESCAPE_MINOR", &tune_threat_escape_minor, 2000, 12000, 500.0, 0.002 },
-    { "THREAT_ENTER_MINOR", &tune_threat_enter_minor, 2000, 12000, 500.0, 0.002 },
-    { "THREAT_ESCAPE_ROOK", &tune_threat_escape_rook, 3000, 16000, 650.0, 0.002 },
-    { "THREAT_ENTER_ROOK", &tune_threat_enter_rook, 3000, 16000, 650.0, 0.002 },
-    { "THREAT_ESCAPE_QUEEN", &tune_threat_escape_queen, 4000, 20000, 800.0, 0.002 },
-    { "THREAT_ENTER_QUEEN", &tune_threat_enter_queen, 4000, 20000, 800.0, 0.002 },
+    { "THREAT_SQUARE", &tune_threat_square, 2000, 12000, 500.0, 0.002 },
     { "NODE_CACHE_BONUS", &tune_node_cache_bonus, 1000, 8000, 350.0, 0.002 },
     { "LMR_MIN_DEPTH", &tune_lmr_min_depth, 1, 3, 0.5, 0.002 },
     { "LMR_QUIET_SCALE", &tune_lmr_quiet_scale, 200, 700, 25.0, 0.002 },

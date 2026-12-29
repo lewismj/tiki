@@ -2,7 +2,7 @@
 
 tiki evaluates positions with an NNUE ("efficiently updatable neural network"): a network whose first and largest
 layer is updated move by move rather than recomputed, so an evaluation costs a few hundred nanoseconds. This page
-describes network format version 9: what it computes, how the engine computes it in integers, and why it's built
+describes network format version 9, and the threat features version 11 adds to it: what it computes, how the engine computes it in integers, and why it's built
 this way. Training is at the end, and in more detail in [training/README.md](../training/README.md).
 
 ![The version 9 network](img/nnue-architecture.png)
@@ -13,10 +13,10 @@ HalfKAv2_hm (22528) -> 768 per side -> pairwise -> concat (768) -> 16 -> [CReLU,
                                                    \__ one of 32 layer stacks: piece count x queens __/
 ```
 
-`models/tiki-2026-12-20.nnue`, `tiki-2026-12-14.nnue`, `tiki-2026-12-06.nnue` and `tiki-2026-11-29.nnue` are version 9. The networks up to `tiki-2026-11-21.nnue` are version 6 (512 per
+`models/tiki-2026-12-29.nnue` is version 11: version 9 with [threat features](#threat-features) as further inputs. `tiki-2026-12-20.nnue`, `tiki-2026-12-14.nnue`, `tiki-2026-12-06.nnue` and `tiki-2026-11-29.nnue` are version 9. The networks up to `tiki-2026-11-21.nnue` are version 6 (512 per
 side, one hidden layer: 512 -> 16 -> CReLU -> 1) or older and need an engine from before version 9; versions 7 and 8 were the same layer
-stack as 9 with PawnPairs features, 512 wide (not released). Builds that embed a network pass over every other
-version (CMake reads each file's version).
+stack as 9 with PawnPairs features, 512 wide (not released). Builds that embed a network pass over every version
+this engine does not read (CMake reads each file's version).
 
 The examples and figures on this page come from a checkpoint of the first version 9 training run (epoch 25 of
 150, so not a finished network), and every number in them is the engine's own: the worked example below was
@@ -283,12 +283,23 @@ i16   out_weights[32][96]
 i32   out_bias[32]
 ```
 
-Version 10 is version 9 with threat features (`--threats` in the trainer, see `nnue.h` and
-`training/tiki_nnue/threats.py`; no version 10 network has been trained yet): the header has `u32 threat_inputs
-(59808)` after `hidden`, and `i8 threat_weights[59808][768]` (at QA) follow `ft_bias`. The engine keeps the threats'
-part in a second int16 accumulator, updated a move at a time from each move's threat changes (found from the
-move's pieces and the lines through their squares when an evaluation first needs them), and adds it to the piece
-features' accumulator saturating as the pairwise inputs are read.
+Version 11 is version 9 with threat features (`nnue.h` defines them): the header has `u32 threat_inputs (59808)` and
+`u32 threat_width (256)` after `hidden`, and `i8 threat_weights[59808][256]` (at QA) follow `ft_bias`. The file is
+50.5 MB. (Version 10 had threat rows of the full 768 and isn't read.)
+
+## Threat features
+
+A threat is a piece that attacks a square and the piece standing on it: which piece attacks which, from where to
+where, of either colour. Kings neither attack nor count as attacked here. There are 59,808 of them per perspective, at
+most 240 active at once.
+
+They are added to 256 of the accumulator's 768 values, the first 128 pairs. The engine keeps their part in a second
+int16 accumulator, updated a move at a time from each move's threat changes (found from the move's pieces and the lines
+through their squares when an evaluation first needs them), and adds it to the piece features' accumulator,
+saturating, as the pairwise inputs are read. Everything after that is the same as in version 9.
+
+They cost about a fifth of the nodes per second (0.79 of `tiki-2026-12-20.nnue`'s on x86-64-vnni512, `bench 14`). The
+`x86-64-avx512icl` build finds the threat changes faster and is about 6% quicker with this network than vnni512.
 
 The engine side is `engine/core/src/nnue/` (`nnue.h` defines the features, quantisation and file format), the
 trainer's `training/tiki_nnue/` (`model.py` the float network, `export.py` the quantisation). The trainer's
@@ -296,20 +307,30 @@ tests check that both compute the same features and the same integer evaluation.
 
 ## The current network
 
-`models/tiki-2026-12-20.nnue` (format version 9) is `tiki-2026-11-29.nnue` (below; epoch 150, before its neurons
-were reordered) fine-tuned on tiki's own self-play positions **only**, without the Lichess and Fishtest data:
+`models/tiki-2026-12-29.nnue` (format version 11) is the first network with threat features, trained from scratch:
 
-- 20.26M positions from `tiki datagen` games (110 files; depth 12, UHO openings), scored by Stockfish 19 at 100k
-  nodes and mapped onto 1M nodes, with exact scores for the positions the tablebases hold, split by whole game
+- 20.34B positions from public game data: Lichess games between players rated 2000+ (2023-01 to 2026-11, relabelled and
+  rescaled, with exact scores where the tablebases hold the position), decisive positions (0.1%) and public engine games
+  (2025-01 to 2026-11, 88% of the total);
+- 200 epochs of 170M positions (1.7 passes), learning rate 1e-3 falling to 1e-5 (cosine), `--wdl 0`, loss power 2, with
+  the factoriser. Epoch 200 was the best, validation 0.002701, against 0.002946 for `tiki-2026-11-29.nnue` on the same
+  positions;
+- then fine-tuned on tiki's own self-play positions only, 39.0M of them, relabelled: 3 epochs of 40M, learning rate 1e-4
+  falling to 1e-6. Validation 0.002441, 0.002413, 0.002410, against 0.002606 for the same fine-tune of the version 9
+  network. Epoch 3 is the network, reordered by `training/py/permute_net.py` (nonzero groups 35% to 26%).
+
+`tiki-2026-12-20.nnue` (format version 9) is `tiki-2026-11-29.nnue` (below; epoch 150, before its neurons
+were reordered) fine-tuned on tiki's own self-play positions **only**, without the data 11-29 was trained on:
+
+- 20.26M positions from `tiki datagen` games (110 files; depth 12, UHO openings), relabelled, with exact
+  scores for the positions the tablebases hold, split by whole game
   (`training/split_datagen.py`) into 13.45M general and 6.40M middlegame positions (drawn in those proportions)
   and 410k held out; the trainer holds out a further 2% of games for its validation loss.
 - 3 epochs of 20M positions (about 3 passes), learning rate 1e-4 falling to 1e-6 (cosine), `--wdl 0`, loss
   power 2. The validation loss was still falling at epoch 3 (0.002849, 0.002823, 0.002818); epoch 3 is the
   network, reordered by `training/permute_net.py` (nonzero groups 36% to 28%).
 
-On the 6,000-position Stockfish reference it orders positions as well as 12-14 in every band (within 0.01), so
-the Lichess and Fishtest positions it no longer trains on aren't forgotten, and its scores near equality are
-closer to Stockfish's (in the 0-50 band, 1.19 times Stockfish's against 1.74 for 12-14). In an SPRT [0, 5] at
+In an SPRT [0, 5] at
 8+0.08 (UHO openings) it beat `tiki-2026-12-14.nnue` by **+31.1 ± 10.3 Elo** (1,402 games, both sides the same
 engine, both networks reordered). The self-play positions all start from UHO openings, so the release check
 against v0.0.9 uses balanced openings (8moves_v3) at 40/20. It hasn't played gauntlets yet; the
@@ -318,34 +339,30 @@ against v0.0.9 uses balanced openings (8moves_v3) at 40/20. It hasn't played gau
 `tiki-2026-12-14.nnue` (format version 9) is the same fine-tune as `tiki-2026-12-06.nnue` (below), with the
 same settings and shares, from more self-play positions: 11.7M from `tiki datagen` (49 files) where 12-06 had
 6.59M, scored and split the same way. Epoch 10, reordered by `training/permute_net.py` (nonzero groups 36% to
-28%). On the 6,000-position Stockfish reference its scores are about the same as 12-06's. In an SPRT [0, 5] at
+28%). In an SPRT [0, 5] at
 8+0.08 it beat `tiki-2026-12-06.nnue` by **+14.2 ± 6.9 Elo** (3,202 games, both sides the same engine, both
 networks reordered).
 
 `tiki-2026-12-06.nnue` (format version 9) is `tiki-2026-11-29.nnue` (below; epoch 150, before its neurons
 were reordered) fine-tuned with tiki's own self-play positions mixed in:
 
-- 6.46M positions from `tiki datagen` games (depth 12, UHO openings), scored by Stockfish 19 at 100k nodes and
-  mapped onto 1M nodes, with exact scores for the positions with 6 or fewer pieces the tablebases hold, split by
+- 6.46M positions from `tiki datagen` games (depth 12, UHO openings), relabelled, with exact scores for the positions with 6 or fewer pieces the tablebases hold, split by
   whole game (`training/split_datagen.py`) into 4.37M general positions, 2.09M middlegame positions (non-pawn
-  material 20+ and Stockfish's score at least 100) and 134k for validation;
+  material 20+ and a score of at least 100) and 134k for validation;
 - each of the two sets is 25% of the positions drawn (`--share`), the rest from 11-29's three sources below.
 
 10 epochs of 30M positions, learning rate 1e-4 falling to 1e-6 (cosine), `--wdl 0`, loss power 2, epoch 10 is
-the network, reordered by `training/permute_net.py` (nonzero groups 36% to 28%, about 1% fewer cycles). The datagen positions bring its scores closer to Stockfish's: against
-games scored by Stockfish at 1M nodes, the ratio of Stockfish's score to the network's falls from 1.28 to 1.13
-(1.46 to 1.18 in openings and middlegames), with no measurable change in how well it orders positions. In an SPRT
+the network, reordered by `training/permute_net.py` (nonzero groups 36% to 28%, about 1% fewer cycles). In an SPRT
 [0, 5] at 8+0.08 it beat the same fine-tune without the datagen positions by **+11.0 ± 6.0 Elo** (4,516 games,
 both sides the same engine, neither network reordered). 
 
-`tiki-2026-11-29.nnue` (format version 9): 16.98B positions from three sources:
+`tiki-2026-11-29.nnue` (format version 9): 16.98B positions from public game data:
 
 - 46 months of Lichess games (2023-01 to 2026-10) between players rated 2000+, Syzygy-corrected, each month
-  rescaled to the same scale (`s` 335), and the labels mapped onto Stockfish 19 at 1M nodes
-  ([relabelling.md](relabelling.md));
+  rescaled to the same scale (`s` 335), and relabelled;
 - the decisive positions of Lichess games from 2026-05 to 2026-10 (about 0.1%), scored 3000 and, with 6 pieces or
   fewer, set to the tablebase result;
-- Fishtest games from 2025-06 to 2026-11, about six positions in seven, since positions are sampled uniformly.
+- public engine games from 2025-06 to 2026-11, about six positions in seven, since positions are sampled uniformly.
 
 Trained on the evaluations only (`--wdl 0`), with the factoriser, 150 epochs of 170M positions with a cosine
 learning rate schedule and loss power 2; epoch 150 is the network (validation 0.003038), with the accumulator's
@@ -356,9 +373,9 @@ gauntlets at 40+0.4 it scored +38 ± 23 against Eleanor 4.1 and +157 ± 21 again
 see the [README](../README.md#strength)).
 
 Before it, `tiki-2026-11-21.nnue` (format version 6, 512 per side) was trained on the same kinds of data before
-the Lichess label mapping (9.98B positions, Fishtest 2026 only), also with `--wdl 0`: 100 epochs of 100M
+the Lichess relabelling (9.98B positions, engine games from 2026 only), also with `--wdl 0`: 100 epochs of 100M
 positions, epoch 97 (validation 0.003057, on a different validation set). `tiki-2026-11-14.nnue` (version 6) used
-2.34B positions from the same 46 months of Lichess games only, labelled with Lichess's Stockfish evaluations (70%)
+2.34B positions from the same 46 months of Lichess games only, labelled with Lichess's evaluations (70%)
 and the game results (30%), 100 epochs of 100M positions, epoch 95 (validation 0.020901). In gauntlets at 8+0.08
 it scored +24 ± 25 against Eleanor 4.1 and +108 ± 27 against Leorik 3.2.1 (300 games each).
 
@@ -385,14 +402,13 @@ python3 training/train_streaming.py --data <dirs> --out <nets> --epochs 150 --ep
 build/engine/app/tiki nnue-eval <nets>/tiki-150.nnue "<fen>"
 ```
 
-- **Data sources:** Lichess's analysed games (Stockfish evaluations), tiki's self-play (`tiki datagen`), and Leela
+- **Data sources:** Lichess's analysed games, public engine games, tiki's self-play (`tiki datagen`), and Leela
   Chess Zero's self-play (`training/lc0.py`, ODbL). A Leela-only network lost to the Lichess one, so Lichess is
   the default.
 - **Syzygy relabelling:** replaces the game result of positions with 6 or fewer pieces with the tablebase result;
   about a third of them were wrong.
-- **Label mapping:** Lichess's evaluations are compressed against Stockfish 19 at 1M nodes (about 0.75 above
-  150 cp), so each period's labels go through a monotone piecewise cubic fitted to a sample Stockfish scored
-  itself ([relabelling.md](relabelling.md)).
+- **Relabelling:** Lichess's evaluations are compressed for large scores, so each period's labels are mapped onto
+  one common scale.
 - **Factoriser:** trains weights shared by all king buckets as well, added into each bucket on export (the network
   file is unchanged).
 - **Hidden layer:** each bucket's hidden layer is trained as its own plus one shared by every bucket, folded together

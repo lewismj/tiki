@@ -312,8 +312,7 @@ side by side.
 The by-file table shows whether one curve fits every month. For the 2023-01 to 2026-10 data it didn't: from
 2026-02 the labels are about 7% more compressed, so the scored sample was split into the two periods, each
 fitted on its own (`fit early.jsonl --kind pchip --n 100`, `fit late.jsonl --kind pchip --n 50`) and each
-month applied with its period's map. The reasoning and results are in
-[docs/relabelling.md](../docs/relabelling.md).
+month applied with its period's map.
 
 #### Adding a Lichess month
 

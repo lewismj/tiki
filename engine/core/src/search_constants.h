@@ -73,16 +73,12 @@ void init_lmr_table();
 #define PRIOR_CMH_SCALE 120      /* min(cap, scale * depth - bias) in the parent's continuation history.    */
 #define PRIOR_CMH_BIAS 100
 /* Quiet ordering (quiet_order_score). */
-#define PAWN_HIST_WEIGHT 1024    /* Pawn history x this / 1024; continuation 2, 4 and 6 plies back x the    */
-#define CONT_ORDER_WEIGHT_2 1019 /* next three / 1024 (1 back: x 1).                                         */
-#define CONT_ORDER_WEIGHT_4 555
+#define CONT_ORDER_WEIGHT_2 1019 /* Continuation 2, 4 and 6 plies back x these / 1024 (pawn history and 1      */
+#define CONT_ORDER_WEIGHT_4 555  /* back: x 1).                                                              */
 #define CONT_ORDER_WEIGHT_6 582
-#define THREAT_ESCAPE_MINOR 4000 /* A knight or bishop leaving / entering a square the opponent's pawns      */
-#define THREAT_ENTER_MINOR 4000  /* attack, a rook one their minors (or pawns) attack, a queen one their      */
-#define THREAT_ESCAPE_ROOK 8000  /* rooks (or minors, pawns) attack.                                          */
-#define THREAT_ENTER_ROOK 8000
-#define THREAT_ESCAPE_QUEEN 12000
-#define THREAT_ENTER_QUEEN 12000
+#define THREAT_SQUARE 4000       /* A knight or bishop leaving (+) or entering (-) a square the opponent's   */
+                                 /* pawns attack; x 2 for a rook and their minors (or pawns), x 3 for a      */
+                                 /* queen and their rooks (or minors, pawns).                                */
 #define NODE_CACHE_BONUS 4096    /* Near the root: x the move's share of the position's searched nodes.      */
 /* Late move reductions (lmr_reduction), [p]. */
 #define LMR_MIN_DEPTH 1          /* From this depth, every move after the first (captures not at PV nodes).  */
@@ -99,7 +95,7 @@ void init_lmr_table();
 #define LMR_STAT_OFFSET 6877     /* ...and -(stat + offset) / div (stat: quiet_stat).                        */
 #define LMR_STAT_DIV 15
 #define LMR_CAPTURE_WINNING 1008 /* Capture (or promotion): less when it wins (attacker below victim)...     */
-#define LMR_CAPTURE_BAD (-192)   /* ...plus this when it loses (see_ge_ref)...                               */
+#define LMR_CAPTURE_BAD (-192)   /* ...plus this when it loses (see_ge_pins)...                              */
 #define LMR_CAPTURE_CUT_NODE 1296 /* ...more at an expected cut node...                                      */
 #define LMR_CAPTURE_NOT_IMPROVING (-288) /* ...plus this when not improving...                               */
 #define LMR_CAPTURE_CHECK (-64)  /* ...less this when it gives check.                                        */
@@ -121,7 +117,7 @@ void init_lmr_table();
 #define FUTILITY_LMR_SQ 192      /* Futility: corrected eval + this / 10 cp * lmr_depth^2...                 */
 #define FUTILITY_STAT_DIV 638    /* ...+ stat / this < alpha.                                                */
 #define SEE_CAPTURE_DEPTH 5      /* SEE pruning, target square attacked: losing captures to this depth,      */
-#define SEE_CAPTURE_MULT 120     /* SEE < -mult * depth (see_ge_ref values)...                               */
+#define SEE_CAPTURE_MULT 120     /* SEE < -mult * depth (see_ge_pins values)...                              */
 #define SEE_QUIET_DEPTH 9        /* ...other moves to this depth, SEE < -mult * lmr_depth - stat / div.     */
 #define SEE_QUIET_MULT 49
 #define SEE_QUIET_STAT_DIV 134

@@ -196,7 +196,7 @@ static inline_always int quiet_order_score(const quiet_ctx_t* q, move_t mv) {
     const int pt = piece_to(mv);
     const bitboard from = 1ULL << get_source_square(mv), to = 1ULL << get_target_square(mv);
     int score = *main_history_entry(q, mv);
-    score += (*q->pawn)[pt] * PAWN_HIST_WEIGHT / 1024;
+    score += (*q->pawn)[pt];
     if (q->cont[0]) score += (*q->cont[0])[pt];
     if (q->cont[1]) score += (*q->cont[1])[pt] * CONT_ORDER_WEIGHT_2 / 1024;
     if (q->cont[3]) score += (*q->cont[3])[pt] * CONT_ORDER_WEIGHT_4 / 1024;
@@ -204,16 +204,16 @@ static inline_always int quiet_order_score(const quiet_ctx_t* q, move_t mv) {
     switch (piece_type(mv)) {
     case 1:
     case 2:
-        if (q->threats.pawns & from) score += THREAT_ESCAPE_MINOR;
-        if (q->threats.pawns & to) score -= THREAT_ENTER_MINOR;
+        if (q->threats.pawns & from) score += THREAT_SQUARE;
+        if (q->threats.pawns & to) score -= THREAT_SQUARE;
         break;
     case 3:
-        if (q->threats.minors & from) score += THREAT_ESCAPE_ROOK;
-        if (q->threats.minors & to) score -= THREAT_ENTER_ROOK;
+        if (q->threats.minors & from) score += 2 * THREAT_SQUARE;
+        if (q->threats.minors & to) score -= 2 * THREAT_SQUARE;
         break;
     case 4:
-        if (q->threats.rooks & from) score += THREAT_ESCAPE_QUEEN;
-        if (q->threats.rooks & to) score -= THREAT_ENTER_QUEEN;
+        if (q->threats.rooks & from) score += 3 * THREAT_SQUARE;
+        if (q->threats.rooks & to) score -= 3 * THREAT_SQUARE;
         break;
     default:
         break;
