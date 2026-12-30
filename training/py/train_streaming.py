@@ -35,7 +35,7 @@ from train import (Log, add_loss_arguments, add_model_arguments, add_schedule_ar
                    check_loss_arguments, console, epoch_result, init_model, load_model, load_scheduler,
                    make_scheduler, run_epoch)
 
-DEFAULT_REFERENCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "reference", "stockfish-1m.txt")
+DEFAULT_REFERENCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "reference", "stockfish-1m.txt")
 
 
 def main():

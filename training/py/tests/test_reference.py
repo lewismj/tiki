@@ -14,7 +14,7 @@ from tiki_nnue.model import SCALE, TikiNNUE
 from tiki_nnue.reference import BANDS, Reference, measures, read_reference, spearman
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-BUNDLED = os.path.join(HERE, "..", "reference", "stockfish-1m.txt")
+BUNDLED = os.path.join(HERE, "..", "..", "reference", "stockfish-1m.txt")
 
 POSITIONS = [
     ("r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3", 30, "a"),
