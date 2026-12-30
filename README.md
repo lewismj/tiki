@@ -77,7 +77,7 @@ Any UCI GUI or tester can run `tiki` (`tiki.exe`) directly.
 | Command                                      |                                                                                        |
 | -------------------------------------------- | -------------------------------------------------------------------------------------- |
 | `tiki bench [depth]`                         | fixed benchmark: node count (a signature of the search and network) and speed          |
-| `tiki datagen <file> [games] [depth] [seed]` | self-play training data: the trainer's binary format for a `.bin` file, text otherwise; options `--book`, `--random`, `--max-open`, `--max-nodes`, `--hard`, `--progress` ([training/README.md](training/README.md#self-play-tiki-datagen)) |
+| `tiki datagen <file> [games] [depth] [seed]` | self-play training data: the trainer's binary format for a `.bin` file, text otherwise; options `--book`, `--random`, `--max-open`, `--max-nodes`, `--hard`, `--progress` ([training/py/README.md](training/py/README.md#self-play-tiki-datagen)) |
 | `tiki nnue-eval <net> <fen>`                 | a network's evaluation of a position                                                   |
 | `tiki quiet [depth]`                         | datagen's quiet test for FENs on stdin: `1` (quiet) or `0` per line, default depth 4    |
 
@@ -88,7 +88,7 @@ Any UCI GUI or tester can run `tiki` (`tiki.exe`) directly.
 | [docs/engine.md](docs/engine.md)       | UCI, move generation, search, time management, evaluation                                |
 | [docs/building.md](docs/building.md)   | build options, Windows, OpenBench's `make`, releases                                     |
 | [docs/testing.md](docs/testing.md)     | bench, SPRTs and gauntlets, OpenBench and SPSA tuning                                    |
-| [docs/nnue.md](docs/nnue.md)           | the network, its data and training (details in [training/README.md](training/README.md)) |
+| [docs/nnue.md](docs/nnue.md)           | the network, its data and training (details in [training/app/README.md](training/app/README.md)) |
 | [scripts/README.md](scripts/README.md) | the build, match and packaging scripts                                                   |
 
 ## Credits
@@ -102,7 +102,9 @@ Any UCI GUI or tester can run `tiki` (`tiki.exe`) directly.
   and written, studied not copied, different search and evaluation, and a benchmark opponent for tiki.
 - [Stockfish](https://github.com/official-stockfish/Stockfish) by the Stockfish developers: a reference for search and
   time management ideas, the network's layers and threat features and the CPU build levels, its code studied not copied,
-  and the source of the bench positions and of opening books tiki is tested with.
+  and the source of the bench positions and of opening books tiki is tested with. Tiki's design differs where speed
+  matters: for example, its threat features feed only 256 of the accumulator's 768 values, a part that planned pawn
+  lever features will share, to limit the cost in nodes per second.
 
 ## Licence
 

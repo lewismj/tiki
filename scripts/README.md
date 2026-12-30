@@ -1,4 +1,9 @@
+## NOTICE - THESE ARE OLD SCRIPTS USED WHEN BOOTSTRAPPING DEVELOPMENT.
+## SEE TIKI APP FOR SELF PLAY TRAINING ETC.
+
 ### Scripts
+
+
 
 -- *build-linux-wsl.sh* Builds tiki (Release) on Linux or in WSL, into `build-linux/`. Options (`--help` lists them):
    `--embed` builds the newest network in `models/` in (`--net <file>` a given one), `--arch <level>`

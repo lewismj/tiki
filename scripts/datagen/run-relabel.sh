@@ -1,6 +1,6 @@
 #!/bin/bash
 # Stockfish labels for every datagen position, on Linux: the twin of F:\datagen-sf\run-relabel.bat. Runs
-# training/label_map.py relabel (Stockfish at 100k nodes, through the fitted 100k -> 1M map) from a tiki
+# training/py/label_map.py relabel (Stockfish at 100k nodes, through the fitted 100k -> 1M map) from a tiki
 # checkout, at low priority, detached (keeps running after logout). Resumable: stop it at any time and run
 # it again; finished files are skipped. Only run it on finished datagen files: a file still being written
 # is relabelled up to its size when its scoring started.

@@ -3,8 +3,8 @@
 # each month with 'lichess_convert --fishtest' into one TIKIBIN1 file, then deletes that month's PGNs, so the
 # disk only ever holds one month of PGNs beside the converted data.
 #
-#   training/fishtest_convert.sh <year 2 digits> <month> [<month> ...]
-#   e.g. training/fishtest_convert.sh 26 01 02 03 04 05 06 07 08 09 10 11
+#   training/py/fishtest_convert.sh <year 2 digits> <month> [<month> ...]
+#   e.g. training/py/fishtest_convert.sh 26 01 02 03 04 05 06 07 08 09 10 11
 #
 # Output: $OUT/fishtest-20YY-MM.bin (a month already converted is skipped). Run from WSL; the download uses the
 # Windows Hugging Face CLI ($HF, hf.exe), which writes to $PGN_WIN (the Windows path of $PGN). Extra options for

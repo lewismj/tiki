@@ -2,7 +2,7 @@
 """A terminal interface for the training pipeline: download, convert, relabel, rescale, train; and for
 analysing a match's games (why tiki lost them, analyse_games.py).
 
-    python3 training/tui.py          (needs 'pip install textual')
+    python3 training/py/tui.py          (needs 'pip install textual')
 
 Runs on Linux, WSL and macOS, and on Windows, where the jobs run in WSL (wsl.exe) and the paths in
 the settings are WSL paths (/mnt/f/...; F:\\... is understood too).

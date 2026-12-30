@@ -57,4 +57,4 @@ UCI and its input thread, the network's file format and evaluation, Syzygy probi
 The Syzygy tests that need tables are ignored unless `TIKI_SYZYGY_PATH` points at them (at least the 3-5 piece
 WDL and DTZ tables), e.g. `TIKI_SYZYGY_PATH=/mnt/f/syzygy/wdl:/mnt/f/syzygy/dtz ctest`. Their expected results
 come from python-chess's own prober. The trainer has its own tests,
-which also check its features and integer evaluation against the engine's ([training/README.md](../training/README.md#tests)).
+which also check its features and integer evaluation against the engine's ([training/py/README.md](../training/py/README.md#tests)).

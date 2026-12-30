@@ -3,7 +3,7 @@
 tiki evaluates positions with an NNUE ("efficiently updatable neural network"): a network whose first and largest
 layer is updated move by move rather than recomputed, so an evaluation costs a few hundred nanoseconds. This page
 describes network format version 9, and the threat features version 11 adds to it: what it computes, how the engine computes it in integers, and why it's built
-this way. Training is at the end, and in more detail in [training/README.md](../training/README.md).
+this way. Training is [at the end](#training).
 
 ![The version 9 network](img/nnue-architecture.png)
 
@@ -150,7 +150,7 @@ SIMD instruction does it: `pmulhrsw` of $x \ll 6$ and $y$ gives $(64xy + 2^{14})
 results pack to uint8 exactly. Most products are 0 (about 11% of the inputs are nonzero during a search), so
 the first layer only reads the weights of groups of four inputs with a nonzero input: a compare of eight groups
 at a time gives a mask, and a table turns the mask into the groups' indices. The order of the inputs doesn't
-matter to the result, so `training/permute_net.py` reorders a trained network to put inputs that are nonzero
+matter to the result, so `training/py/permute_net.py` reorders a trained network to put inputs that are nonzero
 together into the same groups (on tiki-150, 28% of the groups are nonzero instead of 36%).
 
 ## Layer stacks
@@ -324,100 +324,12 @@ tests check that both compute the same features and the same integer evaluation.
   falling to 1e-6. Validation 0.002441, 0.002413, 0.002410, against 0.002606 for the same fine-tune of the version 9
   network. Epoch 3 is the network, reordered by `training/py/permute_net.py` (nonzero groups 35% to 26%).
 
-`tiki-2026-12-20.nnue` (format version 9) is `tiki-2026-11-29.nnue` (below; epoch 150, before its neurons
-were reordered) fine-tuned on tiki's own self-play positions **only**, without the data 11-29 was trained on:
-
-- 20.26M positions from `tiki datagen` games (110 files; depth 12, UHO openings), relabelled, with exact
-  scores for the positions the tablebases hold, split by whole game
-  (`training/split_datagen.py`) into 13.45M general and 6.40M middlegame positions (drawn in those proportions)
-  and 410k held out; the trainer holds out a further 2% of games for its validation loss.
-- 3 epochs of 20M positions (about 3 passes), learning rate 1e-4 falling to 1e-6 (cosine), `--wdl 0`, loss
-  power 2. The validation loss was still falling at epoch 3 (0.002849, 0.002823, 0.002818); epoch 3 is the
-  network, reordered by `training/permute_net.py` (nonzero groups 36% to 28%).
-
-In an SPRT [0, 5] at
-8+0.08 (UHO openings) it beat `tiki-2026-12-14.nnue` by **+31.1 ± 10.3 Elo** (1,402 games, both sides the same
-engine, both networks reordered). The self-play positions all start from UHO openings, so the release check
-against v0.0.9 uses balanced openings (8moves_v3) at 40/20. It hasn't played gauntlets yet; the
-[README](../README.md#strength)'s are 11-29's.
-
-`tiki-2026-12-14.nnue` (format version 9) is the same fine-tune as `tiki-2026-12-06.nnue` (below), with the
-same settings and shares, from more self-play positions: 11.7M from `tiki datagen` (49 files) where 12-06 had
-6.59M, scored and split the same way. Epoch 10, reordered by `training/permute_net.py` (nonzero groups 36% to
-28%). In an SPRT [0, 5] at
-8+0.08 it beat `tiki-2026-12-06.nnue` by **+14.2 ± 6.9 Elo** (3,202 games, both sides the same engine, both
-networks reordered).
-
-`tiki-2026-12-06.nnue` (format version 9) is `tiki-2026-11-29.nnue` (below; epoch 150, before its neurons
-were reordered) fine-tuned with tiki's own self-play positions mixed in:
-
-- 6.46M positions from `tiki datagen` games (depth 12, UHO openings), relabelled, with exact scores for the positions with 6 or fewer pieces the tablebases hold, split by
-  whole game (`training/split_datagen.py`) into 4.37M general positions, 2.09M middlegame positions (non-pawn
-  material 20+ and a score of at least 100) and 134k for validation;
-- each of the two sets is 25% of the positions drawn (`--share`), the rest from 11-29's three sources below.
-
-10 epochs of 30M positions, learning rate 1e-4 falling to 1e-6 (cosine), `--wdl 0`, loss power 2, epoch 10 is
-the network, reordered by `training/permute_net.py` (nonzero groups 36% to 28%, about 1% fewer cycles). In an SPRT
-[0, 5] at 8+0.08 it beat the same fine-tune without the datagen positions by **+11.0 ± 6.0 Elo** (4,516 games,
-both sides the same engine, neither network reordered). 
-
-`tiki-2026-11-29.nnue` (format version 9): 16.98B positions from public game data:
-
-- 46 months of Lichess games (2023-01 to 2026-10) between players rated 2000+, Syzygy-corrected, each month
-  rescaled to the same scale (`s` 335), and relabelled;
-- the decisive positions of Lichess games from 2026-05 to 2026-10 (about 0.1%), scored 3000 and, with 6 pieces or
-  fewer, set to the tablebase result;
-- public engine games from 2025-06 to 2026-11, about six positions in seven, since positions are sampled uniformly.
-
-Trained on the evaluations only (`--wdl 0`), with the factoriser, 150 epochs of 170M positions with a cosine
-learning rate schedule and loss power 2; epoch 150 is the network (validation 0.003038), with the accumulator's
-neurons then reordered by `training/permute_net.py` so the first hidden layer skips more zeros (the evaluation is
-unchanged). At 100k nodes per move it beat the previous network by +30.3 ± 13.6 Elo (1,000 games), but it costs
-about 12-13% in nodes per second, and an SPRT at 8+0.08 was stopped at +8.7 ± 14.7 after 800 games. In
-gauntlets at 40+0.4 it scored +38 ± 23 against Eleanor 4.1 and +157 ± 21 against Leorik 3.2.1 (300 games each;
-see the [README](../README.md#strength)).
-
-Before it, `tiki-2026-11-21.nnue` (format version 6, 512 per side) was trained on the same kinds of data before
-the Lichess relabelling (9.98B positions, engine games from 2026 only), also with `--wdl 0`: 100 epochs of 100M
-positions, epoch 97 (validation 0.003057, on a different validation set). `tiki-2026-11-14.nnue` (version 6) used
-2.34B positions from the same 46 months of Lichess games only, labelled with Lichess's evaluations (70%)
-and the game results (30%), 100 epochs of 100M positions, epoch 95 (validation 0.020901). In gauntlets at 8+0.08
-it scored +24 ± 25 against Eleanor 4.1 and +108 ± 27 against Leorik 3.2.1 (300 games each).
-
-Before those, `tiki-2026-11-13.nnue` was the first network of this architecture (`tiki-2026-11-08.nnue`, 1.95B
-positions from 38 months, 2023-09 to 2026-10, epoch 78 of 80, validation 0.021003 against 0.021329 for the
-best epoch of the previous architecture on the same data) exported again with the finer output scale.
-`tiki-2026-11-08.nnue` beat the previous network (`tiki-2026-11-07.nnue`: the same data, the version 2 architecture, 65 epochs) by
-**+18.3 ± 8.3 Elo** (SPRT [0, 5] passed, 2,722 games at 8+0.08), although it searches about 6% fewer nodes per
-second (that SPRT's builds were AVX2, without VNNI). Before it, `tiki-2026-11-07.nnue` had beaten
-`tiki-2026-11-06.nnue` (1.71B positions, 2024-01 to 2026-09, no relabelling, rescaling or factoriser) by
-+13.1 ± 6.8, which had beaten the one before it (1.1B positions, 2025-01 to 2026-09) by +24 ± 12.
-
 ## Training
 
-[`training/README.md`](../training/README.md) has the details. In short:
+Networks are trained with [Tiki Training](../training/app/README.md), an app written in Eta that sets up a run, starts
+it and follows its losses and speed. It also runs the jobs that prepare the data. The run shown is the current network's,
+before its fine-tune.
 
-```bash
-python3 training/lichess_download.py --download-dir <dir> --months 2024-01:2026-09     # Lichess monthly dumps
-training/lichess_convert/lichess_convert --min-elo 2000 <month>.pgn.zst <month>.bin
-training/syzygy_relabel/syzygy_relabel --tb <tables> <data dir> <relabelled dir>
-python3 training/rescale.py --scale-to 335 <relabelled dir> <rescaled dir>    # see training/README.md, "Adding a Lichess month"
-python3 training/train_streaming.py --data <dirs> --out <nets> --epochs 150 --epoch-positions 170000000 \
-        --hidden 768 --lr-schedule cosine --wdl 0 --loss-power 2 --factoriser
-build/engine/app/tiki nnue-eval <nets>/tiki-150.nnue "<fen>"
-```
+![The training app's Train page](img/training-app.png)
 
-- **Data sources:** Lichess's analysed games, public engine games, tiki's self-play (`tiki datagen`), and Leela
-  Chess Zero's self-play (`training/lc0.py`, ODbL). A Leela-only network lost to the Lichess one, so Lichess is
-  the default.
-- **Syzygy relabelling:** replaces the game result of positions with 6 or fewer pieces with the tablebase result;
-  about a third of them were wrong.
-- **Relabelling:** Lichess's evaluations are compressed for large scores, so each period's labels are mapped onto
-  one common scale.
-- **Factoriser:** trains weights shared by all king buckets as well, added into each bucket on export (the network
-  file is unchanged).
-- **Hidden layer:** each bucket's hidden layer is trained as its own plus one shared by every bucket, folded together
-  on export, so rare buckets (few pieces with queens, many pieces without) start from what the common ones learnt.
-- **PSQT (removed):** a value per feature and output bucket added to the output, as Stockfish had until SFNNv17.
-  Trained on the same recipe it was behind at every epoch (validation 0.021374 vs 0.021330) and -6 ± 20 Elo after
-  340 games, so it was taken out (Stockfish also removed it, as worth nothing).
+The command-line tools behind the data jobs are described in [training/py/README.md](../training/py/README.md).

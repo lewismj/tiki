@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs the trainer's tests, then trains on every .txt and .bin file in the data directories.
 #
-#   training/run_training.sh --data-dir /mnt/f/lichess/data --out /mnt/f/tiki/nets [train.py options]
+#   training/py/run_training.sh --data-dir /mnt/f/lichess/data --out /mnt/f/tiki/nets [train.py options]
 #
 # --data-dir can be given more than once (e.g. Lichess data and tiki's own datagen output).
 # Anything else is passed to train.py (--epochs, --batch-size, --wdl, --lr, --resume, ...).

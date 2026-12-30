@@ -77,7 +77,7 @@ The data and training steps (2 and 3) can also be run from a terminal interface,
 
 ```bash
 pip install textual          # once; the interface's only extra dependency
-python3 training/tui.py      # Linux, WSL, macOS
+python3 training/py/tui.py      # Linux, WSL, macOS
 python training\tui.py       # Windows (PowerShell or cmd)
 ```
 
@@ -374,7 +374,7 @@ Lichess data (fitted against Stockfish at 1M nodes: 83 against 81), so they're n
 `fishtest_convert.sh` downloads and converts a month at a time and deletes the PGNs after each:
 
 ```bash
-training/fishtest_convert.sh 26 01 02 03 04 05 06 07 08 09 10 11     # -> /mnt/f/fishtest-data/fishtest-2026-MM.bin
+training/py/fishtest_convert.sh 26 01 02 03 04 05 06 07 08 09 10 11     # -> /mnt/f/fishtest-data/fishtest-2026-MM.bin
 ```
 
 `make -C lichess_convert test-fishtest PGN=<file.pgn.gz>` checks the conversion against python-chess.
@@ -416,7 +416,7 @@ sample and curve.
 ### 3. Train
 
 ```bash
-pip install -r training/requirements.txt
+pip install -r training/py/requirements.txt
 cd training
 python3 train.py --data ../data/*.txt --out nets --epochs 20
 ```
@@ -425,7 +425,7 @@ Or use `run_training.sh`, which runs the tests first and then trains on every `.
 file in one or more data directories, passing any other options to the trainer:
 
 ```bash
-training/run_training.sh --data-dir /mnt/f/lichess/data-s015 --out /mnt/f/tiki/nets/s015 \
+training/py/run_training.sh --data-dir /mnt/f/lichess/data-s015 --out /mnt/f/tiki/nets/s015 \
                          --epochs 6 --lr-drop 3
 ```
 
@@ -538,9 +538,9 @@ It takes the trainer options above, and:
 training, 13M held out), trained for about 1.85 passes with a cosine learning rate schedule:
 
 ```bash
-python3 training/lichess.py --download-dir /mnt/f/lichess2 --out-dir /mnt/f/lichess2/data-2000-s100 \
+python3 training/py/lichess.py --download-dir /mnt/f/lichess2 --out-dir /mnt/f/lichess2/data-2000-s100 \
                             --months 2025-10:2026-09 --min-elo 2000 --sample 1.0 --workers 14
-./training/run_training.sh --streaming --skip-tests --data-dir /mnt/f/lichess2/data-2000-s100 \
+./training/py/run_training.sh --streaming --skip-tests --data-dir /mnt/f/lichess2/data-2000-s100 \
                            --out /mnt/f/tiki/nets/lichess2-2000-s100-cos --epochs 12 \
                            --epoch-positions 100000000 --lr-schedule cosine --lr-min 1e-5 --buffer 16000000
 ```
