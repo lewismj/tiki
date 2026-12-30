@@ -26,9 +26,10 @@ Here the version with the threat network has beaten v0.0.9, in only 646 games be
 
 ![A finished SPRT in Maui](img/maui-sprt.png)
 
-**Match** plays a fixed number of games against one or more other engines, and reports the Elo differences:
+**Match** plays a fixed number of games against one or more other engines, and reports the Elo differences. Every game
+being played has its own board:
 
-![A finished match in Maui](img/maui-match.png)
+![A match being played in Maui](img/maui-match.png)
 
 ### From the command line
 
@@ -59,9 +60,10 @@ UCI option of its name (`RFP_MARGIN`, `LMR_QUIET_SCALE`, `TM_SOFT_PERCENT`, ...)
 input for them (name, type, value, min, max, C_end, R_end). A normal build keeps them as constants.
 
 Maui tunes such a build directly: choose it on the **SPSA** page and paste the lines of the parameters to tune. The chart
-shows how far each has moved from its start.
+shows how far each has moved from its start, or the eight that moved most. The run shown tunes every parameter, at
+0.1+0.01 for the picture; a real one uses a longer time control and thousands of games.
 
-![An SPSA run in Maui, partly played](img/maui-spsa.png)
+![An SPSA being played in Maui](img/maui-spsa.png)
 
 When it ends, **Test these values** sets up an SPRT of the tuned values against the old ones. If they gain, copy them into
 `engine/core/src/search_constants.h` (the time management ones into `limits.h`).
