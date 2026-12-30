@@ -14,19 +14,35 @@ a 16 MB TT cleared before each, and prints the total nodes and nodes per second.
 
 ## Matches
 
-The bench shows whether behaviour changed, not whether tiki got stronger. For that, `scripts/match.sh` (Linux,
-WSL, macOS) and `scripts\match.bat` (Windows) play matches with [fastchess](https://github.com/Disservin/fastchess),
-downloading it and the UHO opening book into `tools/` the first time:
+The bench shows whether behaviour changed, not whether tiki got stronger. For that it plays matches, in
+[Maui](https://github.com/lewismj/maui), an app written in Eta that plays UCI engines against each other, shows the
+games as they're played and saves them. Its [guide](https://github.com/lewismj/maui/blob/main/docs/guide.md) goes
+through each kind of run.
+
+**SPRT** plays a change against the build before it, until a sequential probability ratio test decides whether it gains
+(bounds `[0, 5]` normalised Elo), usually a few thousand games at 8+0.08. Test one change at a time, though the parts of
+one mechanism go together. A change wanted for what it enables (or a fix) only has to be no worse: bounds `[-3, 1]`.
+Here the version with the threat network has beaten v0.0.9, in only 646 games because the difference is large:
+
+![A finished SPRT in Maui](img/maui-sprt.png)
+
+**Match** plays a fixed number of games against one or more other engines, and reports the Elo differences:
+
+![A finished match in Maui](img/maui-match.png)
+
+### From the command line
+
+`scripts/match.sh` (Linux, WSL, macOS) and `scripts\match.bat` (Windows) play the same kinds of match with
+[fastchess](https://github.com/Disservin/fastchess), downloading it and the UHO opening book into `tools/` the first
+time:
 
 ```bash
 scripts/match.sh sprt build/engine/app/tiki base/engine/app/tiki     # a change against the build before it
 scripts/match.sh gauntlet build/engine/app/tiki /path/to/engine1 /path/to/engine2
 ```
 
-- **`sprt`** plays until a sequential probability ratio test decides whether the new build gains (bounds `[0, 5]`
-  normalised Elo), usually a few thousand games at 8+0.08. Test one change at a time, though the parts of one
-  mechanism go together. A change wanted for what it enables (or a fix) only has to be no worse: `ELO0=-3 ELO1=1`.
-- **`gauntlet`** plays a fixed number of games (200) against each engine and reports the Elo differences.
+- **`sprt`** has the same bounds and time control as above; `ELO0=-3 ELO1=1` for a change that only has to be no worse.
+- **`gauntlet`** plays 200 games against each engine.
 - Settings come from the environment: `TC`, `CONCURRENCY`, `GAMES`, `ELO0`/`ELO1`, `HASH`, `BOOK`, and
   `NEW_EVALFILE`/`BASE_EVALFILE` to test networks (see the top of either script). Games and results go to
   `matches/`.
@@ -40,8 +56,17 @@ reference machine. Workers build with the root `Makefile` ([building.md](buildin
 
 `TUNE=1` (CMake `-DTIKI_TUNE=ON`) turns the search parameters in `engine/core/src/tune.h` into variables, each with a
 UCI option of its name (`RFP_MARGIN`, `LMR_QUIET_SCALE`, `TM_SOFT_PERCENT`, ...), and `tiki tune` prints OpenBench's SPSA
-input for them (name, type, value, min, max, C_end, R_end). A normal build keeps them as constants. OpenBench can't
-pass `TUNE=1`, so a tune runs from a branch that has it:
+input for them (name, type, value, min, max, C_end, R_end). A normal build keeps them as constants.
+
+Maui tunes such a build directly: choose it on the **SPSA** page and paste the lines of the parameters to tune. The chart
+shows how far each has moved from its start.
+
+![An SPSA run in Maui, partly played](img/maui-spsa.png)
+
+When it ends, **Test these values** sets up an SPRT of the tuned values against the old ones. If they gain, copy them into
+`engine/core/src/search_constants.h` (the time management ones into `limits.h`).
+
+OpenBench can't pass `TUNE=1`, so there a tune runs from a branch that has it:
 
 1. Make a branch with `TUNE ?= 1` in the `Makefile`, and push it.
 2. `make TUNE=1 && ./tiki tune`, and paste the lines into OpenBench's SPSA input (without a trailing empty line,
