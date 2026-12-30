@@ -44,7 +44,7 @@ int main(int argc, char* argv[]) {
 
     /* 'tiki datagen <file> [games] [depth] [seed] [--book <file>] [--random <plies>] [--max-open <cp>]
      * [--max-nodes <nodes>] [--hard <file>] [--progress <games>] [--syzygy <dirs>]', NNUE training data
-     * (see training/README.md): the trainer's binary format for a .bin file, text otherwise. Random plies
+     * (see training/py/README.md): the trainer's binary format for a .bin file, text otherwise. Random plies
      * default to 8, or 2 with a book. --hard also saves the end of each game abandoned at --max-nodes.
      * With --syzygy (directories as SyzygyPath) games end in the tables (core/src/datagen.h). */
     if (argc >= 3 && strcmp(argv[1], "datagen") == 0) {

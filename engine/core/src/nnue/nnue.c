@@ -1646,14 +1646,19 @@ typedef struct {
     uint64_t nearest;           /* The knight squares' pieces, and the nearest piece on each line. */
 } ray_view_t;
 
-/* The bytes of 'quarters' (the board's 16-byte quarters, each in both lanes) at 'squares' (0..63; 64 reads square 0). */
+/*
+ * The board's bytes at 'squares', 0 for RAY_OFF_BOARD. 'quarters' are the board's 16-byte quarters, each in both lanes.
+ * Flipping a quarter's number in a square's bits 4 and up leaves 0..15 for the quarter's own squares and 16 or more for
+ * all others, which adding 112 takes to 128 or more: those shuffle to 0, so the four lookups can be ORed.
+ */
 static inline_always __m256i board_bytes(const __m256i* quarters, __m256i squares) {
-    const __m256i bit4 = _mm256_slli_epi16(squares, 3), bit5 = _mm256_slli_epi16(squares, 2);
-    const __m256i low = _mm256_blendv_epi8(_mm256_shuffle_epi8(quarters[0], squares),
-                                           _mm256_shuffle_epi8(quarters[1], squares), bit4);
-    const __m256i high = _mm256_blendv_epi8(_mm256_shuffle_epi8(quarters[2], squares),
-                                            _mm256_shuffle_epi8(quarters[3], squares), bit4);
-    return _mm256_blendv_epi8(low, high, bit5);
+    const __m256i to_top_bit = _mm256_set1_epi8(112);
+    __m256i found = _mm256_setzero_si256();
+    for (int quarter = 0; quarter < 4; quarter++) {
+        const __m256i within = _mm256_xor_si256(squares, _mm256_set1_epi8((char) (quarter << 4)));
+        found = _mm256_or_si256(found, _mm256_shuffle_epi8(quarters[quarter], _mm256_add_epi8(within, to_top_bit)));
+    }
+    return found;
 }
 
 static inline_always ray_view_t ray_view(ray_board_t mailbox, square s) {
