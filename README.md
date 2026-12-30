@@ -103,8 +103,8 @@ Any UCI GUI or tester can run `tiki` (`tiki.exe`) directly.
 - [Stockfish](https://github.com/official-stockfish/Stockfish) by the Stockfish developers: a reference for search and
   time management ideas, the network's layers and threat features and the CPU build levels, its code studied not copied,
   and the source of the bench positions and of opening books tiki is tested with. Tiki's design differs where speed
-  matters: for example, its threat features feed only 256 of the accumulator's 768 values, a part that planned pawn
-  lever features will share, to limit the cost in nodes per second.
+  matters: Currently, for example, its threat features feed only 256 of the accumulator's 768 values, a part that planned pawn
+  lever features will share, to limit the cost in nodes per second. Some work on-going re: using a 'big tiki' NNUE and distilling into a 'little tiki' net.
 
 ## Licence
 
