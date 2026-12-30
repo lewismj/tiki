@@ -1,0 +1,225 @@
+;;; domain/options.eta -- A training run as the form has it: its fields, the
+;;; command they make, what is wrong with them, and what the run would take.
+;;;
+;;; The form is a hash map: text as typed, #t or #f, a list of paths ('data) and
+;;; one of (path . fraction) ('shares). Paths are the jobs' (Linux) ones.
+
+(module domain.options
+  (import std.core std.collections std.math std.regex common.core.text domain.runlog)
+  (export new-form form-keys config->form form-out form-argv form-problems form-warnings form-plan checkpoint-epoch checkpoint-run option-labels option-text)
+  (begin
+
+    (defun new-form ()
+      (hash-map 'name "" 'start "new" 'checkpoint "" 'data '() 'shares '()
+        'hidden "768" 'factoriser #t 'threats #f
+        'epochs "80" 'epoch-positions "100M" 'batch-size "16384" 'buffer "16M"
+        'lr "0.001" 'lr-schedule "cosine" 'lr-min "1e-05" 'lr-drop "10" 'wdl "0" 'loss-power "2"
+        'validation "0.005" 'validation-max "5M" 'reference "" 'reference-compare "" 'workers "4" 'device "" 'seed "1" 'extra ""))
+
+    (define form-keys
+      '(name start checkpoint data shares hidden factoriser threats epochs epoch-positions batch-size buffer lr lr-schedule lr-min lr-drop wdl loss-power
+        validation validation-max reference reference-compare workers device seed extra))
+
+    (defun ref (form key) (hash-map-ref form key))
+
+    ;; 170000000 -> "170M", when nothing is lost by it.
+    (defun count-field (n)
+      (cond ((and (> n 0) (= 0 (modulo n 1000000))) (string-append (number->string (quotient n 1000000)) "M")) (else (number->string n))))
+    (defun number-field (x) (if (and (integer? x) (< (abs x) 1e15)) (number->string (exact x)) (small-number x)))
+
+    ;; The form with a run's options, from its train.log. The name, and what to
+    ;; start from, are the caller's.
+    (defun config->form (form config)
+      (let ((get (lambda (key) (assoc-ref key config))))
+        (foldl
+          (lambda (form f)
+            (let* ((key (car f)) (name (cadr f)) (hit (assoc name config)) (v (and hit (cdr hit))))
+              ;; An option that the run's trainer did not have yet was off.
+              (hash-map-assoc form key
+                (case (caddr f)
+                  ((flag) (if v #t #f))
+                  ((count) (if v (count-field v) (ref form key)))
+                  ((number) (if v (number-field v) (ref form key)))
+                  ((text) (or v ""))
+                  ((list) (or v '()))
+                  (else (map (lambda (s) (cons (car s) (cadr s))) (or v '())))))))
+          form
+          '((data "data" list) (shares "share" shares) (hidden "hidden" number) (factoriser "factoriser" flag) (threats "threats" flag)
+            (epochs "epochs" number) (epoch-positions "epoch_positions" count) (batch-size "batch_size" number) (buffer "buffer" count)
+            (lr "lr" number) (lr-schedule "lr_schedule" text) (lr-min "lr_min" number) (lr-drop "lr_drop" number) (wdl "wdl" number) (loss-power "loss_power" number)
+            (validation "validation" number) (validation-max "validation_max" count) (reference "reference" text) (reference-compare "reference_compare" text)
+            (workers "workers" number) (seed "seed" number)))))
+
+    (defun form-out (form nets) (under nets (trim (ref form 'name))))
+
+    (defun whole (form key) (parse-count (ref form key)))
+    (defun real (form key) (number-of (ref form key)))
+    (defun plain (n) (number->string n))
+    (defun cosine? (form) (string=? "cosine" (ref form 'lr-schedule)))
+    (defun starting? (form how) (string=? how (ref form 'start)))
+
+    ;; The trainer's options (trainer/arguments.eta). The form has no problems.
+    (defun form-argv (form nets)
+      (append (list "--data") (ref form 'data)
+        (apply append (map (lambda (s) (list "--share" (car s) (trim (cdr s)))) (ref form 'shares)))
+        (list "--out" (form-out form nets)
+          "--epochs" (plain (whole form 'epochs)) "--epoch-positions" (plain (whole form 'epoch-positions))
+          "--batch-size" (plain (whole form 'batch-size)) "--hidden" (plain (whole form 'hidden)))
+        (if (ref form 'factoriser) '("--factoriser") '())
+        (if (ref form 'threats) '("--threats") '())
+        (list "--buffer" (plain (whole form 'buffer)) "--lr" (trim (ref form 'lr)) "--lr-schedule" (ref form 'lr-schedule))
+        (if (cosine? form) (list "--lr-min" (trim (ref form 'lr-min))) (list "--lr-drop" (plain (whole form 'lr-drop))))
+        (list "--wdl" (trim (ref form 'wdl)) "--loss-power" (trim (ref form 'loss-power))
+          "--validation" (trim (ref form 'validation)) "--validation-max" (plain (whole form 'validation-max))
+          "--workers" (plain (whole form 'workers)) "--seed" (plain (whole form 'seed)))
+        ;; Blank: the trainer's own choice, the first GPU if there is one.
+        (if (blank? (ref form 'device)) '() (list "--device" (ref form 'device)))
+        (if (blank? (ref form 'reference)) '() (list "--reference" (trim (ref form 'reference))))
+        (if (blank? (ref form 'reference-compare)) '() (list "--reference-compare" (trim (ref form 'reference-compare))))
+        (cond ((starting? form "init") (list "--init" (ref form 'checkpoint))) ((starting? form "resume") (list "--resume" (ref form 'checkpoint))) (else '()))
+        (split-words (ref form 'extra))))
+
+    ;; --- checking it ---------------------------------------------------
+
+    ;; .../tiki-150.pt -> 150, else #f.
+    (defun checkpoint-epoch (path) (let ((m (regex:search "tiki-(\\d+)\\.pt$" path))) (and m (string->number (regex-match-group m 1)))))
+    ;; The run (as the runs actor gives them, with 'path) a checkpoint is of, or #f.
+    (defun checkpoint-run (path runs)
+      (let ((hit (filter (lambda (r) (string=? (of r 'path) (parent-of path))) runs))) (and (pair? hit) (car hit))))
+    (defun run-at (path runs) (let ((hit (filter (lambda (r) (string=? (of r 'path) path)) runs))) (and (pair? hit) (car hit))))
+
+    (define numbers
+      ;; (key label kind least most)
+      '((epochs "Epochs" whole 1 100000) (epoch-positions "Positions in an epoch" whole 0 #f) (batch-size "Batch size" whole 1 #f) (hidden "Accumulator width" whole 2 #f)
+        (buffer "Shuffle buffer" whole 1 #f) (lr "Learning rate" real 0 1) (wdl "Weight of the game result" real 0 1) (loss-power "Loss power" real 1 10)
+        (validation "Held out for validation" real 0 0.5) (validation-max "Positions validated" whole 0 #f) (workers "Workers" whole 1 256) (seed "Seed" whole 0 #f)))
+
+    (defun number-problem (form n)
+      (let* ((key (car n)) (label (cadr n)) (kind (caddr n)) (least (list-ref n 3)) (most (list-ref n 4)) (v (if (eq? kind 'whole) (whole form key) (real form key))))
+        (cond ((not v) (string-append label ": type a " (if (eq? kind 'whole) "whole number, such as 170M or 16384" "number")))
+          ((< v least) (string-append label ": at least " (number->string least)))
+          ((and most (> v most)) (string-append label ": at most " (number->string most)))
+          (else #f))))
+
+    ;; What `measured` says of a path: (bytes . files), 'missing, or #f while it
+    ;; is not known.
+    (defun missing? (measured path) (eq? 'missing (hash-map-ref measured path #f)))
+
+    ;; Why the run cannot start, a list of texts. `runs` are those of the nets
+    ;; folder; `measured` is a hash of paths (see missing?).
+    (defun form-problems (form nets runs measured)
+      (let* ((name (trim (ref form 'name))) (out (form-out form nets)) (there (run-at out runs)) (ckpt (ref form 'checkpoint)) (add (lambda (test text) (if test (list text) '()))))
+        (append
+          (cond ((string=? name "") (list "Give the run a name: it is the folder its networks go in"))
+            ((not (regex:search "^[A-Za-z0-9][A-Za-z0-9._+-]*$" name)) (list "Name: use letters, digits, and - _ . + only"))
+            (else '()))
+          (add (null? (ref form 'data)) "Add some training data")
+          (map (lambda (p) (string-append "There is no " p)) (filter (lambda (p) (missing? measured p)) (append (ref form 'data) (map car (ref form 'shares)))))
+          (map (lambda (p) (string-append "No .bin or .txt files in " p))
+            (filter (lambda (p) (let ((m (hash-map-ref measured p #f))) (and (pair? m) (= 0 (cdr m))))) (ref form 'data)))
+          (share-problems form)
+          (filter (lambda (x) x) (map (lambda (n) (number-problem form n)) numbers))
+          (if (cosine? form)
+            (let ((lr (real form 'lr)) (low (real form 'lr-min)))
+              (add (or (not low) (< low 0) (and lr (> low lr))) "Last learning rate: a number from 0 to the learning rate"))
+            (add (not (and (whole form 'lr-drop) (> (whole form 'lr-drop) 0))) "Epochs between drops: a whole number, at least 1"))
+          (add (and (not (blank? (ref form 'reference-compare))) (missing? measured (ref form 'reference-compare))) "The network to compare with is not there")
+          (let ((words (catch (cons 'ok (split-words (ref form 'extra)))))) (add (not (and (pair? words) (eq? 'ok (car words)))) "Other options: a quote is not closed"))
+          (cond ((starting? form "new") '())
+            ((string=? ckpt "") (list "Choose the checkpoint to start from"))
+            ((missing? measured ckpt) (list (string-append "There is no checkpoint " ckpt)))
+            (else (checkpoint-problems form (checkpoint-run ckpt runs) out)))
+          (add (and there (pair? (checkpoints there)) (not (and (starting? form "resume") (string=? out (parent-of ckpt)))))
+            (string-append name " has checkpoints already, up to epoch " (number->string (highest (if there (checkpoints there) '()))) ": choose another name, or resume it")))))
+
+    (defun highest (ns) (foldl max 0 ns))
+    (defun checkpoints (run) (map car (filter cadr (or (of run 'files-of) '()))))
+
+    (defun share-problems (form)
+      (let* ((shares (ref form 'shares)) (parts (map (lambda (s) (number-of (cdr s))) shares)))
+        (cond ((null? shares) '())
+          ((not (every? (lambda (p) (and p (> p 0) (< p 1))) parts)) (list "Fixed shares: each is a fraction between 0 and 1, such as 0.25"))
+          ((>= (foldl + 0 parts) 1) (list "Fixed shares: together they must leave room for the rest of the data"))
+          ((any? (lambda (s) (member (car s) (ref form 'data))) shares) (list "Fixed shares: a file is in the training data too"))
+          (else '()))))
+
+    ;; A checkpoint fits only a network of the same shape. With --init the
+    ;; threat features may be new; a resumed run keeps everything.
+    (defun checkpoint-problems (form run out)
+      (if (not (and run (of run 'config)))
+        '()
+        (let ((same (lambda (key name) (equal? (ref form key) (if (config-of run name) #t #f)))) (hidden (config-of run "hidden")) (resuming (starting? form "resume"))
+              (epoch (checkpoint-epoch (ref form 'checkpoint))) (say (lambda (test text) (if test (list text) '()))))
+          (append
+            (say (and hidden (not (equal? hidden (whole form 'hidden)))) (string-append "The checkpoint's accumulator is " (number->string (or hidden 0)) " wide: set the same width"))
+            (say (not (same 'factoriser "factoriser")) (string-append "The checkpoint was trained " (if (config-of run "factoriser") "with" "without") " the factoriser: set it the same"))
+            (say (and (config-of run "threats") (not (ref form 'threats))) "The checkpoint has threat features: turn them on")
+            (say (and resuming (ref form 'threats) (not (config-of run "threats"))) "The checkpoint has no threat features: they can be added by fine-tuning, not by resuming")
+            (say (and resuming (config-of run "lr_schedule") (not (equal? (config-of run "lr_schedule") (ref form 'lr-schedule))))
+              (string-append "The checkpoint's learning rate schedule is " (or (config-of run "lr_schedule") "") ": it cannot change when resuming"))
+            (say (and resuming epoch (whole form 'epochs) (>= epoch (whole form 'epochs)))
+              (string-append "That checkpoint is epoch " (number->string (or epoch 0)) " already: raise Epochs to train further"))))))
+
+    ;; What may not be meant, though the run can start.
+    (defun form-warnings (form nets runs)
+      (let* ((run (and (not (starting? form "new")) (checkpoint-run (ref form 'checkpoint) runs))) (epoch (checkpoint-epoch (ref form 'checkpoint))) (say (lambda (test text) (if test (list text) '()))))
+        (append
+          (if (and run (starting? form "resume"))
+            (append
+              (say (and (cosine? form) (config-of run "epochs") (whole form 'epochs) (not (= (config-of run "epochs") (whole form 'epochs))))
+                (string-append "A resumed cosine schedule keeps its own length, " (number->string (or (config-of run "epochs") 0))
+                  " epochs: past that the learning rate rises again. To train further, fine-tune from the checkpoint instead."))
+              (let ((later (filter (lambda (n) (and epoch (> n epoch))) (checkpoints run))))
+                (say (and (pair? later) (string=? (form-out form nets) (of run 'path)))
+                  (string-append "Its later checkpoints, up to epoch " (number->string (highest later)) ", will be written over."))))
+            '())
+          (say (and (starting? form "init") (real form 'lr) (>= (real form 'lr) 0.001) (not (and run (ref form 'threats) (not (config-of run "threats")))))
+            "Fine-tuning at a full learning rate mostly undoes what the checkpoint learnt: your earlier fine-tunes used 0.0001."))))
+
+    ;; What the run would take, an alist of what can be told: epochs (to
+    ;; train), positions, passes, seconds, speed-of (the run its speed is taken
+    ;; from), disk and memory in bytes. `runs` are newest first.
+    (defun form-plan (form nets runs measured)
+      (let* ((epochs (whole form 'epochs)) (per (whole form 'epoch-positions)) (done (if (starting? form "resume") (or (checkpoint-epoch (ref form 'checkpoint)) 0) 0))
+             (left (and epochs (max 0 (- epochs done)))) (sizes (map (lambda (p) (hash-map-ref measured p #f)) (ref form 'data)))
+             (held (or (real form 'validation) 0))
+             ;; A position is 68 bytes in a .bin (trainer/records.eta).
+             (data (and (pair? sizes) (every? pair? sizes) (* (- 1 held) (/ (foldl (lambda (n m) (+ n (car m))) 0 sizes) 68.0))))
+             (each (cond ((not per) #f) ((> per 0) per) (else data))) (total (and left each (* 1.0 left each)))
+             (alike (filter (lambda (r) (and (equal? (config-of r "hidden") (whole form 'hidden)) (equal? (config-of r "threats") (ref form 'threats)))) runs))
+             (timed (filter (lambda (r) (and (pair? (of r 'epochs)) (run-epoch-seconds r) (> (run-epoch-seconds r) 60))) alike))
+             (saved (filter (lambda (r) (pair? (whole-files r))) alike)))
+        (list (cons 'epochs left) (cons 'positions total) (cons 'data data)
+          (cons 'passes (and total data (> data 0) (/ total data)))
+          (cons 'seconds (and total (pair? timed) (/ total (/ (run-positions-per-epoch (car timed)) (run-epoch-seconds (car timed))))))
+          (cons 'speed-of (and (pair? timed) (of (car timed) 'name)))
+          (cons 'disk (and left (pair? saved) (let ((f (car (whole-files (car saved))))) (* left (+ (cadr f) (caddr f))))))
+          (cons 'memory (and (whole form 'buffer) (* 2 68 (whole form 'buffer)))))))
+
+    ;; Epochs with both a checkpoint and a network, newest first.
+    (defun whole-files (run) (filter (lambda (f) (and (cadr f) (caddr f))) (reverse (or (of run 'files-of) '()))))
+
+    ;; --- options in words ----------------------------------------------
+
+    ;; (option label), in the order they are shown.
+    (define option-labels
+      '(("data" "Data") ("share" "Fixed shares") ("init" "Fine-tuned from") ("epochs" "Epochs") ("epoch_positions" "Positions in an epoch") ("lr" "Learning rate")
+        ("lr_schedule" "Schedule") ("lr_min" "Last learning rate") ("lr_drop" "Epochs between drops") ("wdl" "Weight of the game result") ("loss_power" "Loss power")
+        ("hidden" "Accumulator width") ("factoriser" "Factoriser") ("threats" "Threat features") ("batch_size" "Batch size") ("buffer" "Shuffle buffer")
+        ("validation" "Held out for validation") ("validation_max" "Positions validated") ("reference_compare" "Compared with") ("seed" "Seed")))
+
+    (defun short-path (p) (string-append (base-name (parent-of p)) "/" (base-name p)))
+
+    ;; A run's option as text; "" if it has none, or does not use it.
+    (defun option-text (config name)
+      (let ((v (assoc-ref name config)) (cosine (equal? "cosine" (assoc-ref "lr_schedule" config))))
+        (cond ((and (string=? name "lr_min") (not cosine)) "")
+          ((and (string=? name "lr_drop") cosine) "")
+          ((member name '("factoriser" "threats")) (if v "On" "Off"))
+          ((not v) "")
+          ((string=? name "data") (if (> (length v) 6) (string-append (number->string (length v)) " files of " (base-name (parent-of (car v)))) (join-with (map base-name v) ", ")))
+          ((string=? name "share") (join-with (map (lambda (s) (string-append (short-path (car s)) " " (cadr s))) v) ", "))
+          ((member name '("init" "reference_compare")) (short-path v))
+          ((member name '("epoch_positions" "buffer" "validation_max")) (if (and (= v 0) (string=? name "epoch_positions")) "A whole pass" (count-text v)))
+          ((number? v) (number-field v))
+          (else (if (string? v) v "")))))))

@@ -1,0 +1,106 @@
+;;; common/core/text.eta -- Small helpers for numbers, paths and messages.
+
+(module common.core.text
+  (import std.core std.collections std.regex std.math)
+  (export of fixed grouped count-text parse-count number-of size-text duration-text stamp-text base-name parent-of
+    under error-text trim split-words general blank? place-of small-number starts-with?)
+  (begin
+
+    ;; The value of `key` in an alist, or #f.
+    (defun of (alist key) (assoc-ref key alist))
+
+    (defun trim (s) (regex:replace "^\\s+|\\s+$" s ""))
+    (defun blank? (s) (not (regex:search "\\S" s)))
+    (defun starts-with? (s start)
+      (let ((n (string-length start))) (and (>= (string-length s) n) (string=? start (substring s 0 n)))))
+
+    ;; A number with `places` decimals: (fixed -1.005 2) -> "-1.00".
+    (defun fixed (x places)
+      (let* ((unit (exact (round (pow 10 places))))
+             (n (exact (round (* (abs x) unit))))
+             (whole (exact (floor (/ n unit))))
+             (part (number->string (- n (* whole unit)))))
+        (string-append (if (and (< x 0) (> n 0)) "-" "") (number->string whole)
+          (if (= places 0) "" (string-append "." (substring "000000000" 0 (- places (string-length part))) part)))))
+
+    ;; 20340607490 -> "20,340,607,490".
+    (defun grouped (n) (regex:replace "(\\d)(?=(\\d{3})+$)" (number->string (exact (round n))) "$1,"))
+
+    ;; 170000000 -> "170M", 20340607490 -> "20.3B", for reading.
+    (defun count-text (n)
+      (let ((short (lambda (unit letter)
+                     (let ((x (/ n (* 1.0 unit)))) (string-append (fixed x (if (or (>= x 100) (= x (round x))) 0 1)) letter)))))
+        (cond ((>= n 1000000000) (short 1000000000 "B"))
+          ((>= n 1000000) (short 1000000 "M"))
+          ((>= n 10000) (short 1000 "k"))
+          (else (number->string (exact (round n)))))))
+
+    ;; "170M", "1.5e8", "170,000,000" or "16384" as a whole number, or #f.
+    (defun parse-count (s)
+      (let ((m (regex:search "^\\s*([0-9][0-9,_]*(?:\\.[0-9]+)?(?:[eE]\\+?[0-9]+)?)\\s*([kKmMbBgG]?)\\s*$" s)))
+        (and m
+          (let ((n (string->number (regex:replace "[,_]" (regex-match-group m 1) "")))
+                (unit (cond ((member (regex-match-group m 2) '("k" "K")) 1000) ((member (regex-match-group m 2) '("m" "M")) 1000000)
+                        ((member (regex-match-group m 2) '("b" "B" "g" "G")) 1000000000) (else 1))))
+            (and n (let ((whole (* n unit))) (and (< (abs (- whole (round whole))) 1e-6) (exact (round whole)))))))))
+
+    ;; A number, or #f: "nan" and "" are not numbers here.
+    (defun number-of (s) (and (string? s) (regex:search "^\\s*[-+]?[0-9.]+([eE][-+]?[0-9]+)?\\s*$" s) (string->number (trim s))))
+
+    ;; A learning rate or a loss: 0.001, 1e-05, 0.000999938 -> four figures or so.
+    (defun small-number (x)
+      (cond ((= x 0) "0")
+        ((< (abs x) 0.0001) (let loop ((v (abs x)) (e 0)) (if (< v 0.9995) (loop (* v 10.0) (+ e 1))
+                                                             (string-append (if (< x 0) "-" "") (regex:replace "\\.?0+$" (fixed v 2) "") "e-" (number->string e)))))
+        (else (regex:replace "\\.?0+$" (fixed x 6) ""))))
+
+    ;; Six figures, as C's %g writes them: 0.001, 0.000970148, 1e-05.
+    (defun general (x)
+      (if (= x 0) "0"
+        (let* ((power (let loop ((v (abs x)) (e 0)) (cond ((>= v 9.999995) (loop (/ v 10.0) (+ e 1))) ((< v 0.9999995) (loop (* v 10.0) (- e 1))) (else e))))
+               (tidy (lambda (s) (if (regex:search "[.]" s) (regex:replace "[.]?0+$" s "") s))))
+          (if (and (>= power -4) (< power 6)) (tidy (fixed x (- 5 power)))
+            (string-append (tidy (fixed (/ x (pow 10.0 power)) 5)) (if (< power 0) "e-" "e+") (two (abs power)))))))
+
+    (defun size-text (bytes)
+      (cond ((>= bytes 1e12) (string-append (fixed (/ bytes 1e12) 2) " TB"))
+        ((>= bytes 1e10) (string-append (fixed (/ bytes 1e9) 0) " GB"))
+        ((>= bytes 1e9) (string-append (fixed (/ bytes 1e9) 1) " GB"))
+        ((>= bytes 1e6) (string-append (fixed (/ bytes 1e6) 0) " MB"))
+        (else (string-append (fixed (/ bytes 1e3) 0) " kB"))))
+
+    (defun two (n) (if (< n 10) (string-append "0" (number->string n)) (number->string n)))
+
+    ;; 45 -> "45 s", 1146 -> "19 min", 8040 -> "2 h 14 min", 400000 -> "4 d 15 h".
+    (defun duration-text (seconds)
+      (let* ((s (exact (max 0 (round seconds)))) (minutes (quotient (+ s 30) 60)) (hours (quotient minutes 60)))
+        (cond ((< s 90) (string-append (number->string s) " s"))
+          ((< minutes 90) (string-append (number->string minutes) " min"))
+          ((< hours 48) (string-append (number->string hours) " h " (two (modulo minutes 60)) " min"))
+          (else (string-append (number->string (quotient hours 24)) " d " (number->string (modulo hours 24)) " h")))))
+
+    ;; "2026-12-16T10:38:05+00:00" or "2026-12-16 10:38:05" as "2026-12-16 10:38".
+    (defun stamp-text (t) (if (and (string? t) (>= (string-length t) 16)) (string-append (substring t 0 10) " " (substring t 11 16)) ""))
+
+    (defun bare (path) (regex:replace "([^/\\\\])[/\\\\]+$" path "$1"))
+    (defun base-name (path) (let ((m (regex:search "[^/\\\\]+$" (bare path)))) (if m (regex-match-text m) path)))
+    (defun parent-of (path)
+      (let ((m (regex:search "^(.*)[/\\\\][^/\\\\]+$" (bare path))))
+        (cond ((not m) ".") ((string=? "" (or (regex-match-group m 1) "")) "/") (else (regex-match-group m 1)))))
+    ;; Always with a forward slash, which Windows takes too.
+    (defun under (folder name) (string-append (bare folder) "/" name))
+
+    ;; Words as a shell splits them, with quotes around those with spaces.
+    (defun split-words (s)
+      (when (regex:search "[\"']" (regex:replace "\"[^\"]*\"|'[^']*'" s "")) (error "a quote is not closed"))
+      (map (lambda (m) (regex:replace "[\"']" (if (string? m) m (if (pair? m) (car m) (regex-match-text m))) ""))
+        (regex:find-all "(?:\"[^\"]*\"|'[^']*'|[^\\s\"'])+" s)))
+
+    ;; Where `x` is in a list, or #f.
+    (defun place-of (x xs) (let loop ((xs xs) (i 0)) (cond ((null? xs) #f) ((equal? x (car xs)) i) (else (loop (cdr xs) (+ i 1))))))
+
+    ;; The message of a caught error.
+    (defun error-text (e)
+      (cond ((string? e) e)
+        ((and (pair? e) (pair? (cdr e)) (pair? (cdr (cdr e))) (string? (caddr e))) (caddr e))
+        (else "unknown error")))))

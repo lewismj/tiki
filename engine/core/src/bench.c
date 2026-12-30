@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "bench.h"
@@ -32,18 +33,19 @@ const char* const bench_positions[] = {
 const int bench_position_count = (int) (sizeof(bench_positions) / sizeof(bench_positions[0]));
 
 
-/* Entries used (non-zero), the sum of their |values| and how many are near +-HISTORY_MAX. */
+/* Entries away from their cleared value 'start', the sum of their |values| and how many are near +-bound. */
 typedef struct {
-    uint64_t entries, used, total, near_bound;
+    uint64_t entries, used, total, near_bound, above_half;
 } history_summary_t;
 
-static void summarise(history_summary_t* summary, int value) {
+static void summarise(history_summary_t* summary, int value, int start, int bound) {
     summary->entries++;
-    if (value == 0) return;
+    if (value == start) return;
     const int magnitude = value < 0 ? -value : value;
     summary->used++;
     summary->total += (uint64_t) magnitude;
-    if (magnitude >= HISTORY_MAX * 9 / 10) summary->near_bound++;
+    if (magnitude >= bound * 9 / 10) summary->near_bound++;
+    if (magnitude >= bound / 2) summary->above_half++;
 }
 
 static void print_summary(const char* name, const history_summary_t* summary) {
@@ -51,7 +53,20 @@ static void print_summary(const char* name, const history_summary_t* summary) {
     printf("%s: %.2f%% of entries used, mean |value| %.0f, %.1f%% of those near the bound\n", name,
            100.0 * (double) summary->used / (double) (summary->entries ? summary->entries : 1),
            (double) summary->total / used, 100.0 * (double) summary->near_bound / used);
+#ifdef TIKI_SEARCH_STATS
+    printf("%*s  (%.1f%% of those at half the bound or more)\n", (int) strlen(name), "",
+           100.0 * (double) summary->above_half / used);
+#endif
 }
+
+#ifdef TIKI_SEARCH_STATS
+/* The phase of a game a position is in, by its place among the game's positions (0 the first). */
+#define BENCH_PHASES 3
+static int bench_phase(int place) {
+    return place < 5 ? 0 : place < 20 ? 1 : 2;
+}
+static const char* bench_phase_names[BENCH_PHASES] = { "positions 1-5 of a game", "positions 6-20", "positions 21+" };
+#endif
 
 uint64_t bench(int depth) {
     if (depth <= 0) depth = BENCH_DEFAULT_DEPTH;
@@ -74,14 +89,75 @@ uint64_t bench(int depth) {
 #endif
     const uint64_t start = clock_time_ms();
 
-    for (int i = 0; i < bench_position_count; i++) {
-        printf("\nPosition: %d/%d (%s)\n", i + 1, bench_position_count, bench_positions[i]);
+    /* Stats builds: TIKI_BENCH_FENS names a file of FENs, one per line, searched instead. A line
+     * starting with '#' starts a game: its positions are consecutive positions of one game (the
+     * moves one side played). Without such lines every position is a game of its own.
+     * TIKI_BENCH_KEEP=history keeps the search state from one position of a game to the next, as
+     * in play: the history (halved before each search, as every search does), the continuation and
+     * correction history and the statistics' shadow counter moves; the TT is cleared. =all keeps
+     * the TT too, as in play. Otherwise (the control) each position starts as after 'ucinewgame'. */
+    const char* const* positions = bench_positions;
+    int position_count = bench_position_count;
+#ifdef TIKI_SEARCH_STATS
+    enum { max_fens = 4096 };
+    static char fen_lines[max_fens][128];
+    static const char* fen_list[max_fens];
+    static int game_place[max_fens];   /* The position's place in its game, 0 the first. */
+    int keep = 0;
+    const char* keep_env = getenv("TIKI_BENCH_KEEP");
+    if (keep_env && strcmp(keep_env, "history") == 0) keep = 1;
+    if (keep_env && strcmp(keep_env, "all") == 0) keep = 2;
+    for (int i = 0; i < bench_position_count; i++) game_place[i] = 0;
+    const char* fen_file = getenv("TIKI_BENCH_FENS");
+    FILE* f = fen_file ? fopen(fen_file, "r") : NULL;
+    if (f) {
+        int n = 0, place = 0;
+        bool markers = false;
+        char line[128];
+        while (n < max_fens && fgets(line, sizeof(line), f)) {
+            line[strcspn(line, "\r\n")] = 0;
+            if (line[0] == '#') {
+                markers = true;
+                place = 0;
+                continue;
+            }
+            if (!line[0]) continue;
+            memcpy(fen_lines[n], line, sizeof(line));
+            fen_list[n] = fen_lines[n];
+            game_place[n] = markers ? place++ : 0;
+            n++;
+        }
+        fclose(f);
+        positions = fen_list;
+        position_count = n;
+    }
+    static search_stats_t phase_stats[BENCH_PHASES];   /* Large: static, cleared here. */
+    memset(phase_stats, 0, sizeof(phase_stats));
+    int phase_positions[BENCH_PHASES] = {0};
+    history_summary_t phase_history[BENCH_PHASES] = {{0}}, phase_cont[BENCH_PHASES] = {{0}};
+    printf("Search state    : %s\n", keep == 2 ? "kept within a game, TT too (TIKI_BENCH_KEEP=all)" :
+           keep == 1 ? "kept within a game, TT cleared (TIKI_BENCH_KEEP=history)" : "reset for every position");
+#endif
 
-        /* Same state as 'ucinewgame', so each result only depends on the position. */
+    for (int i = 0; i < position_count; i++) {
+        printf("\nPosition: %d/%d (%s)\n", i + 1, position_count, positions[i]);
+
+        /* Same state as 'ucinewgame', so each result only depends on the position (stats builds:
+         * unless the search state is kept within a game, see TIKI_BENCH_KEEP). */
+#ifdef TIKI_SEARCH_STATS
+        const bool new_game = keep == 0 || game_place[i] == 0;
+        if (new_game || keep == 1) tt_clear();
+        if (new_game) init_search_state(&search_state);
+#else
         tt_clear();
         init_search_state(&search_state);
-        snprintf(command, sizeof(command), "position fen %s", bench_positions[i]);
+#endif
+        snprintf(command, sizeof(command), "position fen %s", positions[i]);
         parse_position(command, &board, &search_state);
+#ifdef TIKI_SEARCH_STATS
+        /* Kept state: before each search as 'go' does (history halved, killers and PV cleared). */
+        if (keep) clear_pv_table(&search_state);
+#endif
 
         reset_time_control(&limits);
         limits.depth = depth;
@@ -94,17 +170,31 @@ uint64_t bench(int depth) {
             uint64_t* total = (uint64_t*) &stats;
             const uint64_t* add = (const uint64_t*) &search_state.stats;
             for (size_t w = 0; w < sizeof(stats) / sizeof(uint64_t); w++) total[w] += add[w];
+            const int phase = bench_phase(game_place[i]);
+            uint64_t* phase_total = (uint64_t*) &phase_stats[phase];
+            for (size_t w = 0; w < sizeof(stats) / sizeof(uint64_t); w++) phase_total[w] += add[w];
+            memset(&search_state.stats, 0, sizeof(search_state.stats));
+            phase_positions[phase]++;
+            /* The history tables as this search left them. */
+            const int16_t* main_history = &search_state.quiet->main[0][0][0][0];
+            for (size_t e = 0; e < sizeof(search_state.quiet->main) / sizeof(int16_t); e++)
+                summarise(&phase_history[phase], main_history[e], HIST_CLEAR_MAIN, HISTORY_GRAVITY);
+            const int16_t* cont = &search_state.quiet->cont[0][0][0][0][0][0];
+            for (size_t e = 0; e < sizeof(search_state.quiet->cont) / sizeof(int16_t); e++)
+                summarise(&phase_cont[phase], cont[e], HIST_CLEAR_CONT, HISTORY_GRAVITY);
         }
 #endif
 
-        /* The history table as this search left it. */
-        for (int pc = 0; pc < 12; pc++) {
-            for (int sq = 0; sq < 64; sq++) summarise(&history, search_state.history_moves[pc][sq]);
+        /* The main quiet history as this search left it (entries away from their cleared value). */
+        const int16_t* main_history = &search_state.quiet->main[0][0][0][0];
+        for (size_t e = 0; e < sizeof(search_state.quiet->main) / sizeof(int16_t); e++)
+            summarise(&history, main_history[e], HIST_CLEAR_MAIN, HISTORY_GRAVITY);
 #ifdef TIKI_SEARCH_STATS
+        for (int pc = 0; pc < 12; pc++)
             for (int sq = 0; sq < 64; sq++)
-                for (int v = 0; v < 6; v++) summarise(&capture_history, search_state.capture_history[pc][sq][v]);
+                for (int v = 0; v < 6; v++)
+                    summarise(&capture_history, search_state.capture_history[pc][sq][v], 0, CAPTURE_HISTORY_MAX);
 #endif
-        }
     }
 
     const uint64_t elapsed = clock_time_ms() - start;
@@ -113,15 +203,58 @@ uint64_t bench(int depth) {
     printf("Nodes searched  : %" PRIu64 "\n", nodes);
     printf("Nodes/second    : %" PRIu64 "\n", elapsed ? nodes * 1000 / elapsed : nodes);
 #ifdef TIKI_SEARCH_STATS
+    /* Where the nodes are. */
+    {
+        uint64_t main_nodes = 0;
+        for (int d = 0; d <= 16; d++) main_nodes += stats.nodes_at_depth[d];
+        const double t = nodes ? 100.0 / (double) nodes : 0.0;
+        printf("Node share      : qsearch below its root %.1f%%, qsearch roots (depth 0) %.1f%%, main search %.1f%%\n",
+               t * (double) stats.qsearch_nodes, t * (double) stats.nodes_at_depth[0],
+               t * (double) (main_nodes - stats.nodes_at_depth[0]));
+        printf("By depth        : depth   entered (%% of all)   reached the move loop\n");
+        for (int d = 0; d <= 16; d++) {
+            const uint64_t e = stats.nodes_at_depth[d];
+            if (!e) continue;
+            printf("                  %2d%s %12" PRIu64 " (%5.1f%%)   %5.1f%%\n", d, d == 16 ? "+" : " ", e,
+                   t * (double) e, 100.0 * (double) stats.expanded_at_depth[d] / (double) e);
+        }
+        printf("Moves searched  : depth   TT/first      check   good capt     killer    bad capt      quiet   (full / reduced)\n");
+        for (int d = 0; d < 3; d++) {
+            printf("                  %d    ", d + 2);
+            for (int k = 0; k < 6; k++)
+                printf(" %5.2f/%-5.2f", stats.expanded_at_depth[d + 2] ? (double) stats.move_kind[d][k][0] / (double) stats.expanded_at_depth[d + 2] : 0.0,
+                       stats.expanded_at_depth[d + 2] ? (double) stats.move_kind[d][k][1] / (double) stats.expanded_at_depth[d + 2] : 0.0);
+            printf("   per expanded node\n");
+        }
+        printf("Exits (%% of nodes entered at the depth): depth  draw    TT    TB   RFP  null  probcut  multicut  move loop"
+               " | null tried\n");
+        for (int d = 1; d <= 8; d++) {
+            const uint64_t e = stats.nodes_at_depth[d];
+            if (!e) continue;
+            const double p = 100.0 / (double) e;
+            const uint64_t (*x)[17] = stats.exit_at_depth;
+            printf("                                          %2d %5.1f %5.1f %5.1f %5.1f %5.1f %8.1f %9.1f %10.1f | %5.1f\n",
+                   d, p * x[0][d], p * x[1][d], p * x[2][d], p * x[3][d], p * x[4][d], p * x[5][d], p * x[6][d],
+                   p * stats.expanded_at_depth[d], p * stats.null_tried_at_depth[d]);
+        }
+    }
     /* Move ordering: the higher the first move share and the fewer quiets tried, the better. */
     printf("Cutoffs         : %" PRIu64 ", %.1f%% on the first move\n", stats.cutoffs,
            stats.cutoffs ? 100.0 * (double) stats.first_move_cutoffs / (double) stats.cutoffs : 0.0);
     printf("Quiet cutoffs   : %" PRIu64 ", %.2f quiets tried before each\n", stats.quiet_cutoffs,
            stats.quiet_cutoffs ? (double) stats.quiets_before_cutoff / (double) stats.quiet_cutoffs : 0.0);
-    printf("Singular        : %" PRIu64 " searches (%.1f%% of the nodes), %" PRIu64 " extensions, %" PRIu64
-           " reductions, %" PRIu64 " multi-cuts\n", stats.singular_searches,
-           nodes ? 100.0 * (double) stats.singular_nodes / (double) nodes : 0.0,
-           stats.singular_extensions, stats.singular_reductions, stats.multi_cuts);
+    printf("Singular        : %" PRIu64 " searches (%.1f%% of the nodes), %" PRIu64 " multi-cuts; extension -3..+3:",
+           stats.singular_searches, nodes ? 100.0 * (double) stats.singular_nodes / (double) nodes : 0.0, stats.multi_cuts);
+    for (int e = 0; e < 7; e++) printf(" %" PRIu64, stats.singular_outcome[e]);
+    printf("\n");
+    for (int b = 0; b < 4; b++) {
+        static const char* bands[4] = { "1-3", "4-6", "7-9", "10+" };
+        uint64_t all = 0;
+        for (int e = 0; e < 7; e++) all += stats.ext_hist[b][e];
+        printf("Extensions %-4s : moves searched %" PRIu64 ", extension -3..+3 (%%):", bands[b], all);
+        for (int e = 0; e < 7; e++) printf(" %.2f", all ? 100.0 * (double) stats.ext_hist[b][e] / (double) all : 0.0);
+        printf("\n");
+    }
     {
         const double c = stats.cutoffs ? 100.0 / (double) stats.cutoffs : 0.0;
         const uint64_t* at = stats.cutoff_at;
@@ -166,12 +299,12 @@ uint64_t bench(int depth) {
         }
 
         /* LMR, three views of stats.lmr: by depth band and PV, by reduction, by the move's place. */
-        static const char* places[4] = { "4-5 ", "6-8 ", "9-16", "17+ " };
+        static const char* places[6] = { "2   ", "3   ", "4-5 ", "6-8 ", "9-16", "17+ " };
         static const char* reductions[4] = { "1 ", "2 ", "3 ", "4+" };
-        uint64_t by_depth[3][2][5] = {{{0}}}, by_reduction[4][5] = {{0}}, by_place[4][5] = {{0}};
+        uint64_t by_depth[3][2][5] = {{{0}}}, by_reduction[4][5] = {{0}}, by_place[6][5] = {{0}};
         for (int b = 0; b < 3; b++)
             for (int pv = 0; pv < 2; pv++)
-                for (int pl = 0; pl < 4; pl++)
+                for (int pl = 0; pl < 6; pl++)
                     for (int r = 0; r < 4; r++)
                         for (int k = 0; k < 5; k++) {
                             const uint64_t v = stats.lmr[b][pv][pl][r][k];
@@ -196,7 +329,7 @@ uint64_t bench(int depth) {
                    reductions[r], row[0], row[0] ? 100.0 * (double) row[1] / (double) row[0] : 0.0,
                    beat * (double) row[2], beat * (double) row[3], beat * (double) row[4]);
         }
-        for (int pl = 0; pl < 4; pl++) {
+        for (int pl = 0; pl < 6; pl++) {
             const uint64_t* row = by_place[pl];
             const double beat = row[1] ? 100.0 / (double) row[1] : 0.0;
             printf("                  move #%s    | %11" PRIu64 "  %9.2f%% |             %6.1f%%    %6.1f%%  %6.1f%%\n",
@@ -267,9 +400,75 @@ uint64_t bench(int depth) {
                "the full depth null window search (not necessarily >= beta, see the table above)\n", stats.lmr_searches,
                stats.lmr_searches ? 100.0 * (double) stats.lmr_fail_highs / (double) stats.lmr_searches : 0.0,
                stats.lmr_searches ? 100.0 * (double) stats.lmr_research_holds / (double) stats.lmr_searches : 0.0);
+        {
+            uint64_t all = 0, beyond = 0, ext5 = 0;
+            for (int q = 0; q < 13; q++) all += stats.ply_quarters[q];
+            for (int q = 8; q < 13; q++) beyond += stats.ply_quarters[q];
+            for (int e = 15; e < 32; e++) ext5 += stats.ext_net[e];
+            const double k = all ? 100.0 / (double) all : 0.0;
+            printf("Extensions      : main search nodes by extensions less reductions on the path (%%):");
+            for (int e = 0; e < 32; e++)
+                if (stats.ext_net[e]) printf(" %s%d:%.1f", e == 0 ? "<=" : e == 31 ? ">=" : "", e - 10, k * (double) stats.ext_net[e]);
+            printf("\n                  net +5 or more: %.1f%%; at or beyond ply 2 x root depth: %.2f%%; by ply / root depth (quarters):",
+                   k * (double) ext5, k * (double) beyond);
+            for (int q = 0; q < 13; q++) printf(" %.1f", k * (double) stats.ply_quarters[q]);
+            printf("\n");
+        }
+        printf("LMR node cost   : reduction | reduced searches | re-searched at full depth: didn't hold  needed"
+               " | %% of all nodes: reduced  re-search not held  needed\n");
+        for (int r = 0; r < 4; r++) {
+            const uint64_t* cost = stats.lmr_cost[r];
+            const double k = nodes ? 100.0 / (double) nodes : 0.0;
+            printf("                  %s        | %16" PRIu64 " |                %12" PRIu64 " %8" PRIu64
+                   " |                 %5.1f%%             %5.1f%%   %5.1f%%\n", reductions[r], cost[0], cost[1], cost[2],
+                   k * (double) cost[0], k * (double) cost[1], k * (double) cost[2]);
+        }
+
+        /* Move ordering diagnostic (stat_order_cut): is the ordering where the search loses its work? */
+        printf("\nOrdering        : depth node  |  move loops   cut off  by move #1 | cutting move:  TT/PV  good capt"
+               "    killer   counter   quiet  bad capt\n");
+        static const char* node_types[2] = { "PV/all", "cut   " };
+        for (int b = 0; b < 3; b++) {
+            for (int t = 0; t < 2; t++) {
+                const uint64_t loops = stats.ord_loops[b][t], cuts = stats.ord_cuts[b][t];
+                printf("                  %s  %s | %11" PRIu64 "  %7.1f%%  %8.1f%%  |\n", bands[b], node_types[t], loops,
+                       loops ? 100.0 * (double) cuts / (double) loops : 0.0,
+                       cuts ? 100.0 * (double) stats.ord_first[b][t] / (double) cuts : 0.0);
+            }
+            const uint64_t* band = stats.ord_band[b];
+            const uint64_t cuts = band[0] + band[1] + band[2] + band[3] + band[4] + band[5];
+            const double k = cuts ? 100.0 / (double) cuts : 0.0;
+            printf("                  %s  both   |                                   |              %5.1f%%    %5.1f%%"
+                   "    %5.1f%%    %5.1f%%  %5.1f%%    %5.1f%%\n", bands[b], k * (double) band[0], k * (double) band[1],
+                   k * (double) band[2], k * (double) band[3], k * (double) band[4], k * (double) band[5]);
+        }
+        printf("Wasted work     : depth | move loop nodes: cut off  no cutoff | before the cutting move: %% of the cut-off"
+               " loops' nodes  %% of all nodes\n");
+        for (int b = 0; b < 3; b++) {
+            const uint64_t cut_nodes = stats.ord_loop_nodes[b][1], other = stats.ord_loop_nodes[b][0];
+            printf("                  %s   |          %12" PRIu64 " %10" PRIu64 " |                         %5.1f%%"
+                   "                    %5.1f%%\n", bands[b], cut_nodes, other,
+                   cut_nodes ? 100.0 * (double) stats.ord_wasted[b] / (double) cut_nodes : 0.0,
+                   nodes ? 100.0 * (double) stats.ord_wasted[b] / (double) nodes : 0.0);
+        }
+        {
+            static const char* band_names[6] = { "TT/PV", "good capture", "killer", "counter", "quiet", "bad capture" };
+            printf("                  by the cutting move's band (%% of all nodes):");
+            for (int i = 0; i < 6; i++)
+                printf(" %s %.1f%%%s", band_names[i], nodes ? 100.0 * (double) stats.ord_wasted_band[i] / (double) nodes : 0.0,
+                       i < 5 ? "," : "\n");
+        }
     }
 #endif
     print_summary("History         ", &history);
+#ifdef TIKI_SEARCH_STATS
+    for (int ph = 0; ph < BENCH_PHASES; ph++) {
+        if (!phase_positions[ph]) continue;
+        printf("\n%s: %d positions\n", bench_phase_names[ph], phase_positions[ph]);
+        print_summary("  history (after each search)     ", &phase_history[ph]);
+        print_summary("  continuation (after each search)", &phase_cont[ph]);
+    }
+#endif
 
     init_transposition_table(previous_mb ? previous_mb : BENCH_HASH_MB);
     return nodes;

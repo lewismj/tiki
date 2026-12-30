@@ -1,0 +1,93 @@
+;;; ui/shell.eta -- The window: a home screen with a card for each page, and
+;;; the pages, with a way back home. Laid out as Maui's.
+
+(module ui.shell
+  (import std.core std.collections std.ui common.core.text domain.runlog domain.script tiki.ui ui.session ui.parts ui.train ui.compare ui.stages ui.jobs ui.compute)
+  (export run-app app-view pages)
+  (begin
+
+    ;; (page title about icon)
+    (define sections
+      '(("train" "Train" "Set up a run, start it, and follow its losses, its speed and its check against Stockfish's scores." "flask-conical")
+        ("compare" "Compare" "Which run learnt more? Their losses and checks on one chart, and the settings in which they differ." "chart-line")
+        ("data" "Data" "Get training data ready: download, convert, relabel, rescale and map, a month at a time." "database")
+        ("networks" "Networks" "Average checkpoints, reorder a network for speed, and test the trainer." "network")
+        ("jobs" "Jobs" "Everything started from here, running and finished, with its output." "workflow")
+        ("compute" "Compute" "The memory and device training may use, what it is using now, and what every actor is doing." "cpu")
+        ("folders" "Folders" "Where the networks are, and where this app keeps its settings and logs." "folder-open")))
+    (define pages (cons "home" (map car sections)))
+    (defun section (page) (assoc page sections))
+
+    (define card-width 340)
+    (define home-width 1044)
+    (defun card (s page width)
+      (let ((sec (section page)))
+        (ui:card 'title (cadr sec) 'icon (list-ref sec 3) 'width width 'on-click (lambda (ev) (go-to-page! s page)) (ui:text (caddr sec) 'muted #t))))
+    (defun cards (s names width) (ui:row 'flex 0 (map (lambda (p) (card s p width)) names)))
+
+    (defun home-view (s)
+      (ui:column 'align "center"
+        (ui:column 'width home-width
+          (ui:heading "Tiki Training")
+          (ui:text "Train tiki's networks" 'muted #t)
+          (cards s '("train" "compare" "data") card-width)
+          (cards s '("networks" "jobs") card-width)
+          (ui:divider)
+          (ui:text "Settings" 'muted #t)
+          (cards s '("compute" "folders") card-width)
+          (map (lambda (run) (live-panel s run)) (live-runs s))
+          (messages s))))
+
+    (defun page-view (s page)
+      (list
+        (ui:row 'flex 0 'align "center"
+          (ui:button "\x2190;" 'variant "highlight" 'on-click (lambda (ev) (go-to-page! s "home")))
+          (ui:heading (cadr (section page))))
+        (cond
+          ((ui:get s 'picker) (picker-view s))
+          ((string=? page "train") (train-view s))
+          ((string=? page "compare") (compare-view s))
+          ((string=? page "data") (data-view s))
+          ((string=? page "networks") (networks-page s))
+          ((string=? page "jobs") (jobs-view s))
+          ((string=? page "compute") (compute-view s))
+          (else (folders-view s)))))
+
+    (defun train-view (s)
+      (tiki:tiles s "train"
+        (ui:tile 'key "setup" 'w 3 'h 11 'min-w 2 'min-h 4 'label "Settings" (setup-view s))
+        (ui:tile 'key "progress" 'w 5 'h 11 'min-w 3 'min-h 4 'label "Progress" (ui:column (monitor-view s) (runs-table s)))
+        (ui:tile 'key "results" 'w 4 'h 11 'min-w 2 'min-h 4 'label "Results" (ui:column (check-view s) (networks-view s)))))
+
+    ;; What is running, when its own page is not on screen.
+    (defun progress-box (s)
+      (let ((page (ui:get s 'page)) (live (live-runs s)) (jobs (filter (lambda (j) (and (job-running? j) (not (member (of j 'stage) '("train" "stop"))))) (jobs-now s))))
+        (cond
+          ((and (pair? live) (not (member page '("home" "train" "compute"))))
+           (let ((run (car live)))
+             (ui:float 'title (string-append (of run 'name) " is training")
+               (ui:progress (string-append "Epoch " (number->string (or (of run 'epoch) 0)) " of " (number->string (run-total-epochs run))) 'value (run-fraction run)
+                 'detail (let ((left (run-seconds-left run))) (if left (string-append (duration-text (cdr left)) " left") "")))
+               (tiki:key "open" "Open" "" (lambda () (show-run! s (of run 'path)) (go-to-page! s "train"))))))
+          ((and (pair? jobs) (not (member page '("jobs" "data" "networks" "train"))))
+           (let ((p (job-progress s (car jobs))))
+             (ui:float 'title (string-append (of (car jobs) 'title) " is running")
+               (ui:progress "Done" 'value (progress-fraction p) 'detail (string-append "step " (number->string (cadr p)) " of " (number->string (caddr p))))
+               (tiki:key "open" "Open" "" (lambda () (show-job! s (car jobs)) (go-to-page! s "jobs"))))))
+          (else #f))))
+
+    (defun app-view (s)
+      (let ((page (ui:get s 'page)))
+        (ui:window (if (string=? page "home") "Tiki Training" (string-append "Tiki Training - " (cadr (section page))))
+          'id "eta.app.tiki-training" 'show-title #f 'window-width 1760 'window-height 1000
+          (if (string=? page "home") (home-view s) (page-view s page))
+          (progress-box s)
+          (tiki:look))))
+
+    ;; Open the app with its state in `folder`; returns when its page has
+    ;; closed. Jobs carry on.
+    (defun run-app (folder)
+      (let ((s (session-state folder)))
+        (start-session! s)
+        (ui:run app-view s 'on-tick session-tick! 'tick-ms 100)
+        (end-session! s)))))

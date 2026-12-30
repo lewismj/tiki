@@ -131,6 +131,12 @@ void test_go_clock_limits() {
     /* 'movestogo' divides the clock by the moves left in the time control instead of the estimate. */
     TEST_ASSERT_EQUAL_UINT64(limits.start_time + (60000 - MOVE_OVERHEAD_DEFAULT) / 10 * TM_HARD_PERCENT / 100,
                              limits.stop_time);
+    /* Its soft limit spends most of that share (unused time only carries over), sudden death less. */
+    TEST_ASSERT_EQUAL_UINT64(limits.start_time + (60000 - MOVE_OVERHEAD_DEFAULT) / 10 * TM_MTG_SOFT_PERCENT / 100,
+                             limits.soft_stop_time);
+    parse_go_limits("go wtime 60000 btime 60000", &board, &limits);
+    TEST_ASSERT_EQUAL_UINT64(limits.start_time + (60000 - MOVE_OVERHEAD_DEFAULT) / TM_MOVES_LEFT * TM_SOFT_PERCENT / 100,
+                             limits.soft_stop_time);
 }
 
 /* The time a 'go' command allows the side to move (white, from the start position). */

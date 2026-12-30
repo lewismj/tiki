@@ -1,0 +1,138 @@
+;;; trainer/numpy.eta -- NumPy's default random generator (PCG64, seeded through
+;;; a SeedSequence) and zlib's crc32, as far as the validation split needs them:
+;;; the positions held out must be those that every earlier run held out, or
+;;; its losses and checkpoints could not be compared with new ones.
+
+(module trainer.numpy
+  (import std.core std.collections std.math std.bitset)
+  (export crc32 numpy-rng next-uint32! numpy-choose numpy-permutation)
+  (begin
+
+    (define low32 4294967295)
+
+    ;; --- 32 and 128 bit arithmetic -------------------------------------
+
+    ;; Products stay under 2^63: past that a number is no longer exact.
+    (defun mul32 (a b)
+      (bit-and64 (+ (* (bit-and64 a 65535) b) (* (bit-and64 (* (quotient a 65536) b) 65535) 65536)) low32))
+    (defun shifted-in (x) (bit-xor64 x (quotient x 65536)))
+
+    ;; A 128-bit word is a vector of eight 16-bit parts, the lowest first.
+    (defun words->128 (high-hi high-lo low-hi low-lo)
+      (list->vector (append-map (lambda (w) (list (bit-and64 w 65535) (quotient w 65536))) (list low-lo low-hi high-lo high-hi))))
+    (defun append-map (f xs) (apply append (map f xs)))
+
+    (defun add128 (a b)
+      (let ((out (make-vector 8 0)))
+        (let loop ((i 0) (carry 0))
+          (if (= i 8) out
+            (let ((n (+ (vector-ref a i) (vector-ref b i) carry)))
+              (vector-set! out i (bit-and64 n 65535))
+              (loop (+ i 1) (quotient n 65536)))))))
+
+    (defun mul128 (a b)
+      (let ((out (make-vector 8 0)))
+        (let loop ((k 0) (carry 0))
+          (if (= k 8) out
+            (let ((n (let sum ((i 0) (n carry)) (if (> i k) n (sum (+ i 1) (+ n (* (vector-ref a i) (vector-ref b (- k i)))))))))
+              (vector-set! out k (bit-and64 n 65535))
+              (loop (+ k 1) (quotient n 65536)))))))
+
+    ;; --- seeding -------------------------------------------------------
+
+    ;; numpy.random.SeedSequence(entropy).generate_state(8), 32-bit words;
+    ;; `entropy` is a list of integers below 2^32.
+    (defun seed-words (entropy)
+      (let ((pool (make-vector 4 0)) (k 1135663077) (given (list->vector entropy)))
+        (letrec ((hashed (lambda (v)
+                           (let ((v (bit-xor64 v k)))
+                             (set! k (mul32 k 2468251765))
+                             (shifted-in (mul32 v k)))))
+                 (mixed (lambda (x y) (shifted-in (modulo (- (mul32 3389127133 x) (mul32 1232336661 y)) 4294967296)))))
+          (for-each (lambda (i) (vector-set! pool i (hashed (if (< i (vector-length given)) (vector-ref given i) 0)))) (iota 4))
+          (for-each
+            (lambda (src) (for-each (lambda (dst) (unless (= src dst) (vector-set! pool dst (mixed (vector-ref pool dst) (hashed (vector-ref pool src)))))) (iota 4)))
+            (iota 4))
+          (for-each
+            (lambda (src) (for-each (lambda (dst) (vector-set! pool dst (mixed (vector-ref pool dst) (hashed (vector-ref given src))))) (iota 4)))
+            (filter (lambda (i) (>= i 4)) (iota (vector-length given))))
+          (set! k 2337405405)
+          (map (lambda (i)
+                 (let ((v (bit-xor64 (vector-ref pool (modulo i 4)) k)))
+                   (set! k (mul32 k 1492356589))
+                   (shifted-in (mul32 v k))))
+            (iota 8)))))
+
+    ;; --- the generator -------------------------------------------------
+
+    ;; 0x2360ED051FC65DA44385DF649FCCF645
+    (define multiplier (vector 63045 40908 57188 17285 23972 8134 60677 9056))
+
+    ;; numpy.random.default_rng(entropy): #(state increment spare).
+    (defun numpy-rng (entropy)
+      (let* ((w (list->vector (seed-words entropy)))
+             ;; Each 64-bit word is two of these, its low half first.
+             (state (words->128 (vector-ref w 1) (vector-ref w 0) (vector-ref w 3) (vector-ref w 2)))
+             (seq (words->128 (vector-ref w 5) (vector-ref w 4) (vector-ref w 7) (vector-ref w 6)))
+             (inc (add128 (add128 seq seq) (vector 1 0 0 0 0 0 0 0))) (rng (vector inc inc #f)))
+        ;; From a state of 0, one step gives the increment.
+        (vector-set! rng 0 (add128 inc state))
+        (step! rng)
+        rng))
+
+    (defun step! (rng) (vector-set! rng 0 (add128 (mul128 (vector-ref rng 0) multiplier) (vector-ref rng 1))))
+
+    ;; The next 64 bits as a signed word.
+    (defun next-word! (rng)
+      (step! rng)
+      (let* ((s (vector-ref rng 0)) (part (lambda (i) (bit-xor64 (vector-ref s i) (vector-ref s (+ i 4)))))
+             (w (bit-or64 (bit-shift-left64 (+ (part 2) (* 65536 (part 3))) 32) (+ (part 0) (* 65536 (part 1))))) (turn (quotient (vector-ref s 7) 1024)))
+        (bit-or64 (bit-shift-right64 w turn) (bit-shift-left64 w (- 64 turn)))))
+
+    ;; A 64-bit draw makes two of these; the second is kept for the next call.
+    (defun next-uint32! (rng)
+      (let ((spare (vector-ref rng 2)))
+        (if spare
+          (begin (vector-set! rng 2 #f) spare)
+          (let ((w (next-word! rng))) (vector-set! rng 2 (bit-shift-right64 w 32)) (bit-and64 w low32)))))
+
+    ;; An integer from 0 to `most` (below 2^32 - 1), by Lemire's method.
+    (defun bounded! (rng most)
+      (if (= most 0) 0
+        (let* ((n (+ most 1)) (least (modulo (- low32 most) n)))
+          (let loop ()
+            ;; The product of two 32-bit numbers in two halves.
+            (let* ((x (next-uint32! rng)) (low (* (bit-and64 x 65535) n)) (high (+ (* (quotient x 65536) n) (quotient low 65536)))
+                   (rest (+ (* (bit-and64 high 65535) 65536) (bit-and64 low 65535))))
+              (if (and (< rest n) (< rest least)) (loop) (quotient high 65536)))))))
+
+    ;; The same by masking and drawing again, as NumPy's shuffles do it.
+    (defun masked! (rng most)
+      (let ((mask (let grow ((m 1)) (if (>= m most) m (grow (+ m m 1)))))) (let loop () (let ((x (bit-and64 (next-uint32! rng) mask))) (if (> x most) (loop) x)))))
+
+    (defun shuffle-down! (rng v first draw!)
+      (let loop ((i (- (vector-length v) 1)))
+        (when (>= i first)
+          (let* ((j (draw! rng i)) (x (vector-ref v i))) (vector-set! v i (vector-ref v j)) (vector-set! v j x))
+          (loop (- i 1)))))
+
+    ;; The members of rng.choice(n, count, replace=False), in rising order.
+    (defun numpy-choose (rng n count)
+      (sort <
+        (if (and (> n 10000) (> count (quotient n 50)))
+          (let ((v (list->vector (iota n)))) (shuffle-down! rng v (max 1 (- n count)) bounded!) (map (lambda (i) (vector-ref v i)) (iota count (- n count))))
+          ;; Floyd's: NumPy shuffles these afterwards, which changes no member.
+          (hash-map-keys
+            (foldl (lambda (seen j) (let ((x (bounded! rng j))) (hash-map-assoc seen (if (hash-map-ref seen x #f) j x) #t))) (hash-map) (iota count (- n count)))))))
+
+    ;; rng.permutation(n), a list.
+    (defun numpy-permutation (rng n) (let ((v (list->vector (iota n)))) (shuffle-down! rng v 1 masked!) (vector->list v)))
+
+    ;; zlib.crc32 of a text's bytes, which must be ASCII as far as it matters.
+    (defun crc32 (text)
+      (let loop ((i 0) (crc low32))
+        (if (= i (string-length text))
+          (bit-xor64 crc low32)
+          (loop (+ i 1)
+            (let bits ((k 0) (c (bit-xor64 crc (bit-and64 255 (char->integer (string-ref text i))))))
+              (if (= k 8) c (bits (+ k 1) (if (= 1 (bit-and64 c 1)) (bit-xor64 (quotient c 2) 3988292384) (quotient c 2)))))))))))

@@ -14,9 +14,23 @@
  *     --seed N          sampling seed (default 1)
  *     --max-positions N stop after the game that reaches this many (default 0: all)
  *     --threads N       worker threads (default: the CPUs less one)
+ *     --decisive-only N write only the positions the default leaves out for their eval, with made-up scores:
+ *                       an eval beyond --max-score scores N, a mate N + S x (20 - moves to mate), at least N
+ *                       (default 0: off, the normal output). For won endings, which Lichess scores as mates.
+ *                       The scores are final: don't put these files through rescale.py, whose fit needs
+ *                       ordinary evals (syzygy_relabel is fine).
+ *     --mate-step S     with --decisive-only, the score per move closer to mate (default 10)
+ *     --fishtest        Fishtest PGNs (Stockfish's test games, fastchess/cutechess comments) instead: each move's
+ *                       comment '{-0.92/19 0.323s}' is the score of the side that made the move, from its point of
+ *                       view, for the position it searched (the one before the move). So a position is written with
+ *                       the comment of the move played from it, when that move is quiet and the comment has a
+ *                       centipawn score ('+M5' mates and comments without a score are skipped). --skip-plies
+ *                       counts from the start of the game, not from the FEN header (the opening book's line), so
+ *                       the book's plies are skipped too. No [%eval] is needed. The input is plain text: pipe
+ *                       the .pgn.gz files of a month in with zcat and give /dev/stdin as the input.
  *
  * Positions kept, as lichess.py: mainline positions after ply 'skip-plies' with a Lichess '[%eval]' that isn't
- * a mate and is within 'max-score', not in check, and whose next move is neither a capture nor a promotion.
+ * a mate and is within 'max-score' (with --decisive-only: the other evals), not in check, and whose next move is neither a capture nor a promotion.
  * Records: the pieces in square order (a8 first, tiki's index) as piece * 64 + square, padded with 0xFFFF to 32,
  * the score and result for the side to move, and the side.
  *
@@ -25,6 +39,7 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -61,6 +76,9 @@ const char* ZSTD_getErrorName(size_t code);
 static int opt_min_elo = 0;
 static int opt_skip_plies = 16;
 static int opt_max_score = 3000;
+static int opt_decisive = 0;        /* --decisive-only: 0 for the normal output. */
+static bool opt_fishtest = false;   /* --fishtest: the comments' scores, not [%eval]. */
+static int opt_mate_step = 10;
 static double opt_sample = 1.0;
 static uint64_t opt_seed = 1;
 static uint64_t opt_max_positions = 0;
@@ -323,10 +341,15 @@ static int find_eval(const char* s, const char* end, int64_t* cp) {
         q++;
         if (q < end && *q == '#') {
             q++;
-            if (q < end && (*q == '+' || *q == '-')) q++;
+            bool negative = false;
+            if (q < end && (*q == '+' || *q == '-')) { negative = *q == '-'; q++; }
             const char* d = q;
-            while (q < end && is_digit(*q)) q++;
-            if (q != d && eval_tail(q, end)) return EVAL_MATE;
+            int64_t moves = 0;
+            while (q < end && is_digit(*q)) { if (q - d < 6) moves = moves * 10 + (*q - '0'); q++; }
+            if (q != d && eval_tail(q, end)) {
+                *cp = negative ? -moves : moves;   /* Moves to mate, White's view (+ White mates). */
+                return EVAL_MATE;
+            }
             continue;
         }
         bool negative = false;
@@ -465,6 +488,72 @@ static int result_x2(const char* s, size_t n) {       /* White's result * 2, -1 
     return -1;
 }
 
+/*
+ * The score a position is written with (White's view), or false to skip it, from its [%eval]. By default a
+ * centipawn eval within --max-score as it is, and nothing else. With --decisive-only N, only what the default
+ * leaves out: an eval beyond --max-score scores N, and a mate N plus --mate-step for each move it is closer
+ * than MATE_RAMP_MOVES (mate in 1: N + 19 steps), so the score rises as the mate nears. '#0' (no moves) is skipped.
+ */
+enum { MATE_RAMP_MOVES = 20 };
+
+/* A Fishtest comment's centipawn score: optional whitespace, '[+-]?<digits>.<digits>' then '/' (the depth), as the
+ * mover's score in pawns. False for anything else (a mate '+M5/30', 'book', an empty comment). */
+static bool fishtest_score(const char* s, const char* end, int64_t* cp) {
+    while (s < end && is_space(*s)) s++;
+    const char* q = s;
+    if (q < end && (*q == '+' || *q == '-')) q++;
+    const char* int_start = q;
+    while (q < end && is_digit(*q)) q++;
+    if (q == int_start || q >= end || *q != '.') return false;
+    const char* frac_start = ++q;
+    while (q < end && is_digit(*q)) q++;
+    if (q == frac_start || q >= end || *q != '/') return false;
+    char buf[64];
+    const size_t n = (size_t) (q - s);
+    if (n >= sizeof(buf)) return false;
+    memcpy(buf, s, n);
+    buf[n] = 0;
+    const double cents = strtod(buf, NULL) * 100;
+    if (!(cents < 1e9 && cents > -1e9)) return false;
+    *cp = (int64_t) nearbyint(cents);        /* Round half to even, as Python's round(). */
+    return true;
+}
+
+/* The game's ply at a FEN header's position: from its full move number (the last field) and side to move. */
+static int fen_ply(const char* fen, size_t len, int side) {
+    size_t e = len;
+    while (e > 0 && is_space(fen[e - 1])) e--;
+    size_t b = e;
+    while (b > 0 && is_digit(fen[b - 1])) b--;
+    long fullmove = 1;
+    if (b < e) {
+        fullmove = 0;
+        for (size_t i = b; i < e && fullmove < 100000; i++) fullmove = fullmove * 10 + (fen[i] - '0');
+    }
+    if (fullmove < 1) fullmove = 1;
+    return (int) ((fullmove - 1) * 2 + (side == black));
+}
+
+static bool eval_score(int eval_kind, int64_t eval_cp, int64_t* score) {
+    const int64_t magnitude = eval_cp < 0 ? -eval_cp : eval_cp;
+    const int64_t sign = eval_cp < 0 ? -1 : 1;
+    if (!opt_decisive) {
+        if (eval_kind != EVAL_CP || magnitude > opt_max_score) return false;
+        *score = eval_cp;
+        return true;
+    }
+    if (eval_kind == EVAL_CP && magnitude > opt_max_score) {
+        *score = sign * opt_decisive;
+        return true;
+    }
+    if (eval_kind == EVAL_MATE && magnitude > 0) {
+        const int64_t closer = magnitude < MATE_RAMP_MOVES ? MATE_RAMP_MOVES - magnitude : 0;
+        *score = sign * (opt_decisive + opt_mate_step * closer);
+        return true;
+    }
+    return false;
+}
+
 static void emit(output_t* out, board_t* board, int64_t cp, uint64_t game_key, int ply) {
     if (opt_sample < 1.0) {
         const uint64_t h = splitmix(game_key ^ splitmix(opt_seed * 0x100000001b3ULL + (uint64_t) ply));
@@ -526,7 +615,7 @@ static token_kind next_token(const char* s, const char* e, san_t* san, size_t* l
 /* Converts one game's text (from its '[Event ' line to the next game's). Returns whether lichess.py counts it
  * (it has '[%eval '). */
 static bool convert_game(worker_t* w, const char* text, const char* end) {
-    if (!memmem(text, (size_t) (end - text), "[%eval ", 7)) return false;
+    if (!opt_fishtest && !memmem(text, (size_t) (end - text), "[%eval ", 7)) return false;
     output_t* out = &w->out;
 
     /* Headers. */
@@ -584,6 +673,12 @@ static bool convert_game(worker_t* w, const char* text, const char* end) {
     int eval_kind = EVAL_NONE;
     int64_t eval_cp = 0;
     const uint64_t game_key = opt_sample < 1.0 ? text_hash(text, end) : 0;
+    /* --fishtest: the game's ply at the start (the FEN's), and the position before the last mainline move while
+     * it waits for that move's comment ('pending': it qualified). */
+    const int ply_base = opt_fishtest && fen ? fen_ply(fen, fen_len, main_line->board.side) : 0;
+    uint8_t pending_pos[POS_BYTES];
+    bool pending = false;
+    int pending_ply = 0;
 
     /* Movetext. */
     bool fresh_line = true;
@@ -604,7 +699,16 @@ static bool convert_game(worker_t* w, const char* text, const char* end) {
                 const char* body = s + 1;
                 const char* close = memchr(body, '}', (size_t) (end - body));
                 const char* body_end = close ? close : end;
-                if (!skip && node_depth == 0 && in_variation && eval_kind == EVAL_NONE)
+                if (opt_fishtest) {
+                    int64_t cp;
+                    if (!skip && node_depth == 0 && pending && fishtest_score(body, body_end, &cp) &&
+                        (cp < 0 ? -cp : cp) <= opt_max_score) {
+                        board_t before;
+                        load_pos(pending_pos, &before);
+                        emit(out, &before, before.side == white ? cp : -cp, game_key, pending_ply);
+                    }
+                    if (!skip && node_depth == 0) pending = false;      /* Only the move's first comment. */
+                } else if (!skip && node_depth == 0 && in_variation && eval_kind == EVAL_NONE)
                     eval_kind = find_eval(body, body_end, &eval_cp);
                 if (close) { line = close + 1; line_end = next_line(line, end); }
                 else { line = line_end = end; }
@@ -649,11 +753,19 @@ static bool convert_game(worker_t* w, const char* text, const char* end) {
             else if (kind == T_CASTLE_SHORT || kind == T_CASTLE_LONG) mv = parse_castle(&cur->board, kind == T_CASTLE_SHORT);
             if (!mv && kind != T_NULL) { skip = 1; continue; }
 
-            if (node_depth == 0) {
+            if (node_depth == 0 && opt_fishtest) {
+                /* The position before this move waits for the move's comment, if it qualifies. */
+                pending = mv && ply_base + ply >= opt_skip_plies && !side_in_check(&cur->board) &&
+                          !get_capture_flag(mv) && !get_promoted_piece(mv);
+                if (pending) { save_pos(&cur->board, pending_pos); pending_ply = ply; }
+                ply++;
+            } else if (node_depth == 0) {
                 /* The mainline node 'ply' has its next move: keep its position if it qualifies. */
-                if (ply > opt_skip_plies && eval_kind == EVAL_CP && (eval_cp < 0 ? -eval_cp : eval_cp) <= opt_max_score &&
-                    !side_in_check(&cur->board) && !(mv && (get_capture_flag(mv) || get_promoted_piece(mv))))
-                    emit(out, &cur->board, eval_cp, game_key, ply);
+                if (ply > opt_skip_plies && !side_in_check(&cur->board) &&
+                    !(mv && (get_capture_flag(mv) || get_promoted_piece(mv)))) {
+                    int64_t score;
+                    if (eval_score(eval_kind, eval_cp, &score)) emit(out, &cur->board, score, game_key, ply);
+                }
                 ply++;
                 eval_kind = EVAL_NONE;
             }
@@ -822,7 +934,8 @@ static double now_seconds(void) {
 
 static void usage(void) {
     fprintf(stderr, "usage: lichess_convert [--min-elo N] [--skip-plies N] [--max-score N] [--sample F] [--seed N]\n"
-                    "                       [--max-positions N] [--threads N] <dump.pgn.zst|dump.pgn> <out.bin>\n");
+                    "                       [--max-positions N] [--threads N]\n"
+                    "                       [--decisive-only N [--mate-step S]] [--fishtest] <dump.pgn.zst|dump.pgn> <out.bin>\n");
     exit(2);
 }
 
@@ -831,7 +944,8 @@ int main(int argc, char** argv) {
     const char* out_path = NULL;
     for (int i = 1; i < argc; i++) {
         const char* a = argv[i];
-        if (a[0] == '-' && a[1] == '-') {
+        if (!strcmp(a, "--fishtest")) opt_fishtest = true;
+        else if (a[0] == '-' && a[1] == '-') {
             if (i + 1 >= argc) usage();
             const char* v = argv[++i];
             if (!strcmp(a, "--min-elo")) opt_min_elo = atoi(v);
@@ -841,13 +955,16 @@ int main(int argc, char** argv) {
             else if (!strcmp(a, "--seed")) opt_seed = strtoull(v, NULL, 10);
             else if (!strcmp(a, "--max-positions")) opt_max_positions = strtoull(v, NULL, 10);
             else if (!strcmp(a, "--threads")) opt_threads = atoi(v);
+            else if (!strcmp(a, "--decisive-only")) opt_decisive = atoi(v);
+            else if (!strcmp(a, "--mate-step")) opt_mate_step = atoi(v);
             else usage();
         } else if (!in_path) in_path = a;
         else if (!out_path) out_path = a;
         else usage();
     }
     if (!in_path || !out_path || opt_skip_plies < 0 || opt_min_elo < 0 || opt_max_score < 0 ||
-        opt_sample < 0.0 || opt_sample > 1.0)
+        opt_sample < 0.0 || opt_sample > 1.0 || opt_decisive < 0 || opt_mate_step < 0 || (opt_fishtest && opt_decisive) ||
+        (int64_t) opt_decisive + (int64_t) opt_mate_step * (MATE_RAMP_MOVES - 1) > 32767)
         usage();
     if (opt_threads <= 0) {
         const long cpus = sysconf(_SC_NPROCESSORS_ONLN);

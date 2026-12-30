@@ -1,0 +1,118 @@
+;;; actor/tracer.eta -- A trace of this machine's actors, for the Compute page.
+;;;
+;;; Eta's trace (std.actor.trace) is one for the whole process, and each event
+;;; is handed out once, so one actor keeps it: this one, started by
+;;; the page. Pages ask it for the last seconds of events; it traces
+;;; only while a page has asked in the last few seconds.
+;;;
+;;; Actors are given names to show by the code that starts them, with
+;;; tracer-name!: "Files", "Machine" and so on.
+
+(module actor.tracer
+  (import std.core std.collections std.io std.actor std.actor.trace std.time)
+  (export tracer-main tracer-name! start-tracer! stop-tracer! tracer-window tracer-name tracer-keep-ms)
+  (begin
+
+    (define tracer-name 'tiki-tracer)
+
+    ;; How much of the trace is kept, and the most events kept.
+    (define tracer-keep-ms 20000)
+    (define most-events 10000)
+    ;; Tracing stops when no page has asked for this long.
+    (define idle-ms 10000)
+    ;; How often the events are collected while tracing.
+    (define collect-ms 500)
+
+    (define kinds '(spawn exit crash link send in out))
+
+    ;; Give `pid` a name to show. Nothing happens if the tracer is not running.
+    (defun tracer-name! (pid label)
+      (let ((tracer (whereis tracer-name)))
+        (when tracer (send tracer (list 'name pid label)))))
+
+    ;; Ask for the trace: the answer comes as a message,
+    ;;   ('trace events names dropped)
+    ;; events are the last tracer-keep-ms of std.actor.trace events, oldest
+    ;; first, or #f when the trace has only now started; names are (pid-text . name) for trace-timeline; dropped is how
+    ;; many events the trace has lost so far. Nothing comes if the tracer is not
+    ;; running.
+    (defun tracer-window ()
+      (let ((tracer (whereis tracer-name)))
+        (when tracer (send tracer (list 'window (self))))
+        (and tracer #t)))
+
+    (defun of (event key) (let ((x (assq key event))) (and x (cdr x))))
+
+    ;; The events after `cut` microseconds, at most most-events of them.
+    (defun recent (events cut)
+      (let ((kept (filter (lambda (e) (>= (or (of e 'time) 0) cut)) events)))
+        (drop (max 0 (- (length kept) most-events)) kept)))
+
+    ;; The pids the events name, as text.
+    (defun pids-in (events)
+      (foldl
+        (lambda (seen e)
+          (foldl (lambda (seen p) (if p (hash-map-assoc seen (display->string p) #t) seen)) seen (list (of e 'pid) (of e 'peer))))
+        (hash-map)
+        events))
+
+    ;; `names` (pid text -> (pid . name)) without the actors that have gone
+    ;; and are no longer in the events.
+    (defun pruned (names events)
+      (let ((seen (pids-in events)))
+        (foldl
+          (lambda (kept key) (if (or (alive? (car (hash-map-ref names key))) (hash-map-ref seen key #f)) kept (hash-map-dissoc kept key)))
+          names
+          (hash-map-keys names))))
+
+    ;; Names given, with the registered ones, as (pid text . name).
+    (defun all-names (names)
+      (append
+        (map (lambda (key) (cons key (cdr (hash-map-ref names key)))) (hash-map-keys names))
+        (foldl
+          (lambda (acc name) (let ((pid (whereis name))) (if pid (cons (cons (display->string pid) (symbol->string name)) acc) acc)))
+          '()
+          (registered))))
+
+    ;; A failure ends the trace and starts it afresh, rather than ending the
+    ;; actor. The trace is the whole process's, so it stops with the tracer.
+    (defun start-tracer! () (unless (whereis tracer-name) (spawn tracer-main)))
+    (defun stop-tracer! () (let ((tracer (whereis tracer-name))) (when tracer (send tracer '(EXIT)))))
+
+    (defun tracer-main ()
+      (register tracer-name (self))
+      (trap-exit! #t)
+      (let forever ()
+        (let ((r (catch (keep-trace))))
+          (catch (trace-stop))
+          (unless (eq? r 'exit)
+            (time:sleep-ms 1000)
+            (forever)))))
+
+    (defun keep-trace ()
+      ;; tracing: whether a trace is running; asked: when a page last asked;
+      ;; events: kept so far, oldest first; names: pid text -> (pid . name);
+      ;; tidied: when the names of actors gone were last let go of.
+      (let loop ((tracing #f) (asked 0) (events '()) (names (hash-map)) (tidied (time:monotonic-ms)))
+        (let* ((now (time:monotonic-ms))
+               (stop? (and tracing (> (- now asked) idle-ms)))
+               (events (cond (stop? (trace-stop) '())
+                         (tracing (let ((all (append events (trace-events))))
+                                    (if (null? all) all (recent all (- (or (of (last all) 'time) 0) (* 1000 tracer-keep-ms))))))
+                         (else '())))
+               (tracing (and tracing (not stop?)))
+               (tidy? (> (- now tidied) tracer-keep-ms))
+               (names (if tidy? (pruned names events) names))
+               (tidied (if tidy? now tidied))
+               (m (receive-after (if tracing collect-ms 60000))))
+          (cond
+            ((and (pair? m) (eq? (car m) 'name))
+             (loop tracing asked events (hash-map-assoc names (display->string (cadr m)) (cons (cadr m) (caddr m))) tidied))
+            ((and (pair? m) (eq? (car m) 'window))
+             (unless tracing (trace-start 'kinds kinds))
+             ;; Events #f: the trace has only now started.
+             (send (cadr m) (list 'trace (and tracing events) (all-names names) (trace-dropped)))
+             (loop #t (time:monotonic-ms) events names tidied))
+            ;; stop-tracer!, or an exit.
+            ((and (pair? m) (eq? (car m) 'EXIT)) 'exit)
+            (else (loop tracing asked events names tidied))))))))

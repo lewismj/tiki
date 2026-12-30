@@ -6,6 +6,7 @@
 #include <stdatomic.h>
 #include "search_constants.h"
 #include "nnue/nnue.h"
+#include "quiet_history.h"
 
 static_assert(NNUE_STACK_SIZE > MAX_PLY + 1, "the NNUE stack must hold the deepest search path");
 
@@ -17,11 +18,11 @@ typedef struct {
     uint64_t first_move_cutoffs;
     uint64_t quiet_cutoffs;
     uint64_t quiets_before_cutoff;
-    uint64_t singular_searches;   /* Searches without the TT move, the nodes they took, and what came of them. */
+    uint64_t singular_searches;   /* Searches without the TT move, the nodes they took, and what came of them: */
     uint64_t singular_nodes;
-    uint64_t singular_extensions;
-    uint64_t singular_reductions;
-    uint64_t multi_cuts;
+    uint64_t singular_outcome[7]; /* the TT move's extension -3..+3, or...                                      */
+    uint64_t multi_cuts;          /* ...a multi-cut.                                                          */
+    uint64_t ext_hist[4][7];      /* Each move searched by [depth 1-3, 4-6, 7-9, 10+][its extension -3..+3].  */
     uint64_t cutoff_at[5];        /* Cutoffs by the cutting move's place among those searched: 1, 2, 3-4, 5-8, 9+. */
     uint64_t capture_cutoffs;     /* Cutoffs by a capture (promotions that don't capture count as quiet). */
     uint64_t tt_move_nodes;       /* Move loops (negamax) with a TT move... */
@@ -39,10 +40,20 @@ typedef struct {
     uint64_t quiets_searched[3][2][2];
     uint64_t quiet_cut_nodes[3][2][2];
     uint64_t quiet_cut_rank[3][2][2][5];
-    /* Reduced searches by [depth band][non-PV, PV][move place 4-5, 6-8, 9-16, 17+][reduction 1, 2, 3, 4+]:
+    /* Reduced searches by [depth band][non-PV, PV][move place 2, 3, 4-5, 6-8, 9-16, 17+][reduction 1, 2, 3, 4+]:
      * [0] searches, [1] beat alpha (so re-searched at full depth), and what the full depth search
      * then found: [2] at or below alpha, [3] between alpha and beta, [4] at or above beta. */
-    uint64_t lmr[3][2][4][4][5];
+    uint64_t lmr[3][2][6][4][5];
+    /* Nodes of reduced searches by [reduction 1, 2, 3, 4+]: [0] the reduced searches, and the searches
+     * again at full depth of those that beat alpha: [1] ending at or below alpha (the re-search
+     * didn't hold), [2] above it (needed). */
+    uint64_t lmr_cost[4][3];
+    /* Main search nodes by where they are against the iteration's depth, at entry: [ply + depth -
+     * root depth + 10], the extensions less the reductions on
+     * the path (0 for none, clamped to -10 .. +21); and by ply in quarters of the root depth (0 ..
+     * 11, [12] 3x or more), so [8] onwards is at or beyond ply 2 * root depth. */
+    uint64_t ext_net[32];
+    uint64_t ply_quarters[13];
     /* Capture history's effect on ordering, by [depth band][non-PV, PV][no TT move, TT move], over the
      * captures other than the TT move at move loops with at least two of them: the loops, those
      * where it changed the top capture, the captures, those whose place among the captures it
@@ -71,6 +82,32 @@ typedef struct {
      * the two schemes order differently. [lower type][higher type]. */
     uint64_t victim_pairs[5][5];
     uint64_t victim_pair_flips[5][5];
+    /* Where the nodes are: qsearch nodes below a qsearch root, and main search nodes by the depth they
+     * were entered with ([16]: 16 or more; [0]: depth 0, a qsearch root), those entered and those that
+     * reached the move loop (not cut off by the TT, a draw, pruning or the qsearch). */
+    uint64_t qsearch_nodes;
+    uint64_t nodes_at_depth[17];
+    uint64_t expanded_at_depth[17];
+    /* Why a main search node ended before its move loop, by entered depth: [0] draw, [1] TT cutoff,
+     * [2] tablebase, [3] reverse futility, [4] null move, [5] ProbCut, [6] multi-cut. And null moves tried. */
+    uint64_t exit_at_depth[7][17];
+    uint64_t null_tried_at_depth[17];
+    /* Moves searched at nodes entered with depth 2-4, by [depth - 2][kind: TT or first move, check, good
+     * capture or promotion, killer, bad capture, other quiet][full depth, reduced]. */
+    uint64_t move_kind[3][6][2];
+    /* Move ordering (stat_order_cut, stat_order_loop_end), singular searches left out. By [depth
+     * band 1-3, 4-6, 7+]: move loops by the node's expected type [PV or all node, cut node], those
+     * that cut off and those cut by the first move searched; the cutting move's ordering band [TT or
+     * PV move, good capture or queen promotion, killer, counter move, quiet, losing capture]; the
+     * nodes the move loops took [didn't cut off, cut off] and, of the ones that cut off, the nodes
+     * spent on the moves searched before the cutting move (by depth band and by its band). */
+    uint64_t ord_loops[3][2];
+    uint64_t ord_cuts[3][2];
+    uint64_t ord_first[3][2];
+    uint64_t ord_band[3][6];
+    uint64_t ord_loop_nodes[3][2];
+    uint64_t ord_wasted[3];
+    uint64_t ord_wasted_band[6];
 } search_stats_t;
 
 /* Only 64-bit counters, so the bench can sum two of them word by word. */
@@ -79,37 +116,21 @@ static_assert(sizeof(search_stats_t) % sizeof(uint64_t) == 0, "search_stats_t ho
 
 
 /**
- * Continuation history: how good a quiet move has been as a follow-up to the move made 1, 2 and 4
- * plies before it (the opponent's last move, our previous one, our one before that),
- * [ply back index][that move's key][this move's key], a key being piece * 64 + target square (piece
- * with its colour). Within +-HISTORY_MAX, updated with the history's bonus and malus. Kept for the
- * game (cleared by 'ucinewgame', not aged between moves: it's far sparser than the history, so
- * halving it every move would keep it near zero). 3.5 MB, so it's kept outside the search state:
- * main_cont_history for the main search, each Lazy SMP helper allocates its own.
- */
-#define CONT_PLIES 3
-#define CONT_KEYS (12 * 64)
-static inline_always int cont_ply_back(int i) { return i == 2 ? 4 : i + 1; } /* 1, 2, 4 */
-typedef int16_t cont_history_t[CONT_PLIES][CONT_KEYS][CONT_KEYS];
-extern cont_history_t main_cont_history;
-/* quiet_history (search.c) sums the history and CONT_PLIES continuation entries: ordered by the sum /
- * this, which keeps quiet moves inside their band (within +-HISTORY_MAX, under the killers). */
-#define QUIET_ORDER_DIVISOR (CONT_PLIES + 1)
-static_assert((CONT_PLIES + 1) * HISTORY_MAX / QUIET_ORDER_DIVISOR <= HISTORY_MAX, "quiet moves stay in their band");
-
-/**
  * Correction history: how far the search's scores have come out from the static eval in positions
  * sharing a feature, used to correct the eval (search.c, eval_correction). Per side to move, three
  * tables: the pawn structure (each colour's pawns), white's other pieces and black's other pieces
  * (each piece type's squares), indexed by a hash of those squares. Entries in 1/CORR_GRAIN cp.
- * Kept for the game (cleared by 'ucinewgame'). 192 KB, kept outside the search state like the
- * continuation history: main_corr_history for the main search, each Lazy SMP helper its own.
+ * Kept for the game (cleared by 'ucinewgame'). 192 KB, kept outside the search state: one table,
+ * main_corr_history, shared by the main search and every Lazy SMP helper, so each thread learns from
+ * the others' searches. Entries are loaded and stored atomically (relaxed: plain moves on x86); two
+ * threads updating one entry at once can lose an update, which only costs a little learning.
  */
 #define CORR_BITS 14
 #define CORR_SIZE (1 << CORR_BITS)
 #define CORR_TABLES 3
-typedef int16_t corr_history_t[2][CORR_TABLES][CORR_SIZE];
+typedef _Atomic int16_t corr_history_t[2][CORR_TABLES][CORR_SIZE];
 extern corr_history_t main_corr_history;
+extern quiet_history_t main_quiet_history;
 
 typedef struct align {
     /*
@@ -118,16 +139,16 @@ typedef struct align {
      * is simplified using a matrix.
      */
     uint64_t repetition_check[MAX_MOVES];
+    int16_t repetition_distance[MAX_MOVES]; /* Per entry of repetition_check, see find_repetition. */
     uint32_t pv_table[MAX_PLY][MAX_PLY];
-    int32_t history_moves[12][64];
     int32_t capture_history[12][64][6]; /* [moving piece][target square][captured piece type], see score_move. */
-    uint32_t killer_moves[2][MAX_PLY];
+    uint32_t killer_moves[MAX_PLY + 1]; /* One per ply (quiet_history.h), the next ply's cleared at node entry. */
     uint32_t excluded_moves[MAX_PLY]; /* The TT move a singular extension search leaves out at this ply (0: none). */
     int static_evals[MAX_PLY];        /* The network's eval at each ply of the search path, -INF in check (improving). */
     uint8_t nmp_min_ply;              /* No null move below this ply (0: none), during a null move verification. */
     uint32_t path_moves[MAX_PLY];     /* The move made at each ply of the search path (0: a null move), set before */
                                       /* its child is searched (continuation history).                             */
-    cont_history_t* cont_history;     /* See cont_history_t. */
+    quiet_history_t* quiet;           /* Quiet history, counter moves, node cache (quiet_history.h). */
     corr_history_t* corr_history;     /* See corr_history_t. */
     uint8_t pv_length[MAX_PLY];
     uint64_t nodes;
@@ -142,6 +163,7 @@ typedef struct align {
     uint16_t null_move_index;  /* repetition_check index of the position after the last null move (0 if none). */
     bool follow_pv;
     bool score_pv;
+    bool corr_shared;          /* Other threads update the correction history during this search (learn_correction). */
     int score;                 /* Score of the last completed iteration (side to move). */
     int thread_id;             /* 0 for the main thread, which checks the clock and reports. */
     _Atomic uint64_t shared_nodes; /* Helper threads publish 'nodes' here for the main thread. */
@@ -163,25 +185,23 @@ static inline_always void clear_search_tables(search_state_t* search_state) {
 }
 
 /**
- * History is kept from move to move in a game, halved before each search so older results fade.
- * Keeping it unchanged lost Elo (SPRT -16 +- 9, before the scaled bonus). Halving it against
- * clearing it: +4.7 +- 5.6 after 5960 games, stopped at LLR 1.23 [0, 5] (kept as not a loss).
+ * Before each search: the quiet history ages (quiet_history_new_search); the capture history is
+ * halved.
  */
 static inline_always void age_history(search_state_t* search_state) {
-    int32_t* h = &search_state->history_moves[0][0];
-    for (size_t i = 0; i < sizeof(search_state->history_moves) / sizeof(*h); i++) h[i] /= 2;
+    quiet_history_new_search(search_state->quiet);
     int32_t* c = &search_state->capture_history[0][0][0];
     for (size_t i = 0; i < sizeof(search_state->capture_history) / sizeof(*c); i++) c[i] /= 2;
 }
 
-/* A new search state (as 'ucinewgame') using 'table' for its continuation history and
- * 'corrections' for its correction history, both cleared. */
-static inline_always void init_search_state_with(search_state_t* search_state, cont_history_t* table,
+/* A new search state (as 'ucinewgame') using 'table' for its quiet history, cleared, and the
+ * shared correction history, 'corrections', as it is (shared, so init_search_state clears it). */
+static inline_always void init_search_state_with(search_state_t* search_state, quiet_history_t* table,
                                                  corr_history_t* corrections) {
-    search_state->cont_history = table;
-    memset(*table, 0, sizeof(cont_history_t));
+    search_state->quiet = table;
+    quiet_history_clear(table);
     search_state->corr_history = corrections;
-    memset(*corrections, 0, sizeof(corr_history_t));
+    search_state->corr_shared = false;
     search_state->nodes = 0;
     search_state->pv_nodes = 0;
     search_state->best_move_nodes = 0;
@@ -192,20 +212,22 @@ static inline_always void init_search_state_with(search_state_t* search_state, c
     atomic_init(&search_state->shared_nodes, 0);
     search_state->ply = 0;
     search_state->repetition_index = 0;
+    memset(search_state->repetition_distance, 0, sizeof(search_state->repetition_distance));
     search_state->null_move_index = 0;
     search_state->score = 0;
     search_state->score_pv = false;
     search_state->follow_pv = true;
     clear_search_tables(search_state);
-    memset(search_state->history_moves, 0, sizeof (search_state->history_moves));
     memset(search_state->capture_history, 0, sizeof (search_state->capture_history));
     memset(search_state->repetition_check, 0ULL, sizeof(search_state->repetition_check));
     nnue_stack_init(&search_state->nnue);
 }
 
-/* A new search state (as 'ucinewgame'), with the main continuation and correction history tables. */
+/* A new search state (as 'ucinewgame'), with the main continuation and correction history tables,
+ * both cleared. */
 static inline_always void init_search_state(search_state_t* search_state) {
-    init_search_state_with(search_state, &main_cont_history, &main_corr_history);
+    memset(main_corr_history, 0, sizeof(corr_history_t));
+    init_search_state_with(search_state, &main_quiet_history, &main_corr_history);
 }
 
 /* Before each search ('go'). The game history from 'position' is kept for the repetition checks. */
@@ -228,18 +250,43 @@ static inline_always void clear_pv_table(search_state_t* search_state) {
  * repetition_check[repetition_index] holds the current position, entries below it are the
  * earlier positions (game history from 'position', then the search path).
  *
- * Only positions with the same side to move (every second entry) since the last irreversible
- * move ('fifty_move' plies back) and the last null move can repeat. The position two plies back
- * can't, as each side has only made one move, so the scan starts four plies back.
+ * The position at 'index' (its hash already stored) against the earlier ones: the distance in
+ * plies back to its last earlier occurrence, negated if that occurrence was itself a repetition
+ * (so this is the position's third occurrence), 0 if none. Only
+ * positions with the same side to move (every second entry) since the last irreversible move
+ * ('fifty_move' plies back) and the last null move can repeat. The position two plies back can't,
+ * as each side has only made one move, so the scan starts four plies back. Worked out once, when
+ * the position is recorded (record_position); is_repetition then only reads it.
  */
-static inline_always bool contains_repetition(search_state_t* search_state, const uint64_t position_hash, int fifty_move) {
-    int oldest = search_state->repetition_index - fifty_move;
+static inline_always int find_repetition(const search_state_t* search_state, int index, int fifty_move) {
+    int oldest = index - fifty_move;
     if (oldest < search_state->null_move_index) oldest = search_state->null_move_index;
 
-    for (int i = search_state->repetition_index - 4; i >= oldest; i -= 2) {
-        if (search_state->repetition_check[i] == position_hash) return true;
+    const uint64_t position_hash = search_state->repetition_check[index];
+    for (int i = index - 4; i >= oldest; i -= 2) {
+        if (search_state->repetition_check[i] == position_hash) {
+            return search_state->repetition_distance[i] != 0 ? -(index - i) : index - i;
+        }
     }
-    return false;
+    return 0;
+}
+
+/* Stores the position at 'index' of the history with its repetition distance (find_repetition). */
+static inline_always void record_position(search_state_t* search_state, int index, uint64_t position_hash,
+                                          int fifty_move) {
+    search_state->repetition_check[index] = position_hash;
+    search_state->repetition_distance[index] = (int16_t) find_repetition(search_state, index, fifty_move);
+}
+
+/**
+ * Whether the current position, 'ply' plies from the root, is a draw by repetition: if it
+ * repeats once a position after the root (a side that can repeat once can keep repeating),
+ * or for the third time anywhere (a negative distance). A single earlier occurrence at or before
+ * the root isn't a draw, the other side doesn't have to repeat it again.
+ */
+static inline_always bool is_repetition(const search_state_t* search_state, int ply) {
+    const int distance = search_state->repetition_distance[search_state->repetition_index];
+    return distance != 0 && distance < ply;
 }
 
 

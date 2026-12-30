@@ -1,0 +1,59 @@
+;;; domain/script.eta -- A job as a bash script: its steps in order, stopping at
+;;; the first that fails, with the job's own lines among the output, from which
+;;; `follow-job` tells how far it is.
+
+(module domain.script
+  (import std.core std.collections std.regex common.core.text)
+  (export make-step step-argv step-command job-script new-progress follow-job progress-fraction)
+  (begin
+
+    (define marker "[tiki-training]")
+
+    ;; A step is skipped, when it is reached, if any of `skip-if` exists.
+    ;; `env` is an alist.
+    (defun make-step (argv . more) (list argv (if (pair? more) (car more) '()) (if (and (pair? more) (pair? (cdr more))) (cadr more) '())))
+    (define step-argv car)
+
+    (defun quoted (word)
+      (if (regex:search "^[A-Za-z0-9_@%+=:,./-]+$" word) word (string-append "'" (regex:replace "'" word "'\"'\"'") "'")))
+
+    (defun step-command (step)
+      (string-append (apply string-append (map (lambda (e) (string-append (car e) "=" (quoted (cdr e)) " ")) (caddr step))) (join-with (map quoted (car step)) " ")))
+
+    ;; It notes INT and TERM without stopping at them itself (they reach the
+    ;; step too: the job is one process group), so the last line is written
+    ;; after a stop as well. $$ is that group's number.
+    (defun job-script (steps folder log)
+      (let ((n (number->string (length steps))))
+        (join-with
+          (append
+            (list "trap : INT TERM" (string-append "exec >" (quoted log) " 2>&1 </dev/null") (string-append "echo \"" marker " pid $$\"")
+              "export COLUMNS=140 PYTHONUNBUFFERED=1" (string-append "cd " (quoted folder) " || { echo \"" marker " exit 1\"; exit 1; }") "code=0")
+            (map-indexed
+              (lambda (i step)
+                (let* ((command (step-command step)) (run (string-append command " || code=$?")) (skip (cadr step)))
+                  (string-append "if [ $code -eq 0 ]; then echo " (quoted (string-append marker " step " (number->string (+ i 1)) "/" n ": " command)) "; "
+                    (if (null? skip) run
+                      (string-append "if " (join-with (map (lambda (p) (string-append "[ -e " (quoted p) " ]")) skip) " || ")
+                        "; then echo " (quoted (string-append marker " skipped: it is there already")) "; else " run "; fi"))
+                    "; fi")))
+              steps)
+            (list (string-append "echo \"" marker " exit $code\"") "exit $code" ""))
+          "\n")))
+
+    ;; How far a job is: (pid step steps command per-cent exit).
+    (defun new-progress () (list #f 0 0 "" 0 #f))
+
+    (defun follow-job (p line)
+      (if (starts-with? line marker)
+        (let ((step (regex:search "step (\\d+)/(\\d+): (.*)$" line)) (pid (regex:search "\\] pid (\\d+)" line)) (exit (regex:search "\\] exit (\\d+)" line)))
+          (cond (step (list (car p) (string->number (regex-match-group step 1)) (string->number (regex-match-group step 2)) (regex-match-group step 3) 0 #f))
+            (pid (cons (string->number (regex-match-group pid 1)) (cdr p)))
+            (exit (append (take 5 p) (list (string->number (regex-match-group exit 1)))))
+            (else p)))
+        (let ((m (regex:search "(?:^|\\s)(\\d+(?:\\.\\d+)?)%" line)))
+          (if m (append (take 4 p) (list (min 100 (string->number (regex-match-group m 1))) (list-ref p 5))) p))))
+
+    (defun progress-fraction (p)
+      (cond ((equal? 0 (list-ref p 5)) 1.0) ((= 0 (caddr p)) 0.0)
+        (else (/ (+ (max 0 (- (cadr p) 1)) (/ (list-ref p 4) 100.0)) (* 1.0 (caddr p))))))))

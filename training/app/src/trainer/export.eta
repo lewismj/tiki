@@ -1,0 +1,100 @@
+;;; trainer/export.eta -- The engine's network file (engine/core/src/nnue/nnue.h,
+;;; tiki_nnue/export.py), version 9, or 11 with threat features: a header, then
+;;; each layer as whole numbers. All little endian:
+;;;
+;;;   "TIKINNUE", version, inputs, hidden (32 bits each), and in version 11 the
+;;;   threat inputs and the width of their rows
+;;;   rows of the features and their bias (16 bits, 1.0 = 255), threat rows (8)
+;;;   first layer (8 bits, 1.0 = 64), its bias (32, 1.0 = 8128), and its rows 14
+;;;   and 15, the skip, by themselves (16 bits, 1.0 = 1024; zero in the 8-bit)
+;;;   second layer (8 bits) and bias (32), output (16, 1.0 = 2048) and bias (32)
+;;;
+;;; evaluate-exported computes what the engine does, whole numbers included.
+
+(module trainer.export
+  (import std.core std.collections std.fs std.math std.torch trainer.features trainer.network)
+  (export export-network! read-exported evaluate-exported)
+  (begin
+
+    (define row-one 255)
+    (define weight-one 64)
+    (define sum-one 8128)
+    (define skip-one 1024)
+    (define skip-most 2032)
+    (define output-one 2048)
+    (define activation-one 127)
+    (define magic (map char->integer '(#\T #\I #\K #\I #\N #\N #\U #\E)))
+
+    (define ranges '((int8 -128 127) (int16 -32768 32767) (int32 -2147483648 2147483647)))
+    (defun whole-numbers (t scale type)
+      (let ((x (tround (t* (to-dtype (detach t) 'float64) scale))) (range (cdr (assq type ranges))))
+        (when (or (< (item (tmin x)) (car range)) (> (item (tmax x)) (cadr range))) (error "a weight is out of the network format's range: it must be clipped in training"))
+        (to-device (to-dtype x type) "cpu")))
+
+    ;; Written beside `path` first, so that a run stopped in the middle leaves
+    ;; no broken network.
+    (defun export-network! (net path)
+      (with-no-grad
+        (lambda ()
+          (let* ((get (lambda (name) (network-param net name))) (threats (network-has? net 'threat.weight)) (first (first-weights net)) (skip (whole-numbers (narrow first 1 14 2) skip-one 'int16))
+                 (rest (whole-numbers first weight-one 'int8)) (part (string-append path ".part")) (add! (lambda (t) (tensor-to-file (contiguous t) part 'append))))
+            (when (> (item (tmax (tabs (to-dtype skip 'int32)))) skip-most) (error "a skip weight is beyond the engine's range: it must be clipped in training"))
+            (fill! (narrow rest 1 14 2) 0)
+            (tensor-to-file (from-list magic 'uint8) part)
+            (add! (from-list (append (list (if threats 11 9) piece-inputs (network-hidden net)) (if threats (list threat-inputs threat-width) '())) 'int32))
+            (add! (whole-numbers (feature-rows net) row-one 'int16))
+            (add! (whole-numbers (get 'ft_bias) row-one 'int16))
+            (when threats (add! (whole-numbers (get 'threat.weight) row-one 'int8)))
+            (add! rest)
+            (add! (whole-numbers (first-biases net) sum-one 'int32))
+            (add! skip)
+            (add! (whole-numbers (get 'l2_weight) weight-one 'int8))
+            (add! (whole-numbers (get 'l2_bias) sum-one 'int32))
+            (add! (whole-numbers (get 'out_weight) output-one 'int16))
+            (add! (whole-numbers (get 'out_bias) (* activation-one output-one) 'int32))
+            (fs:rename-file part path)))))
+
+    ;; --- a comparison network ------------------------------------------
+
+    ;; The network at `path` on a device: an alist of float64 tensors, which
+    ;; hold its whole numbers, and every sum of them, exactly.
+    (defun read-exported (path device)
+      (let* ((size (fs:file-size path)) (head (if (>= size 28) (tensor-from-file path 0 1 28) (error (string-append path ": not a tiki network")))) (field (lambda (i) (item (index (view-dtype (contiguous (narrow head 1 8 20)) 'int32) (list 0 i)))))
+             (version (field 0)) (hidden (field 2)) (threats (= version 11)) (at (if threats 28 20)))
+        (unless (equal? magic (to-list (tflatten (narrow head 1 0 8)))) (error (string-append path ": not a tiki network")))
+        (unless (and (or threats (= version 9)) (= (field 1) piece-inputs) (or (not threats) (and (= (field 3) threat-inputs) (= (field 4) threat-width))))
+          (error (string-append path ": a network of another version or feature set")))
+        (let* ((take! (lambda (shp bytes type)
+                        (let ((n (* bytes (foldl * 1 shp))))
+                          (when (> (+ at n) size) (error (string-append path ": the file is cut short")))
+                          (let ((t (tensor-from-file path at 1 n))) (set! at (+ at n)) (to-dtype (to-device (reshape (view-dtype t type) shp) device) 'float64)))))
+               (rows (take! (list piece-inputs hidden) 2 'int16)) (bias (take! (list hidden) 2 'int16)) (threat (if threats (take! (list threat-inputs threat-width) 1 'int8) #f))
+               (first (take! (list (* output-buckets first-width) hidden) 1 'int8)) (first-bias (take! (list output-buckets first-width) 4 'int32)) (skip (take! (list (* 2 output-buckets) hidden) 2 'int16))
+               (second (take! (list output-buckets second-width (* 2 first-width)) 1 'int8)) (second-bias (take! (list output-buckets second-width) 4 'int32))
+               (output (take! (list output-buckets (* 2 (+ first-width second-width))) 2 'int16)) (output-bias (take! (list output-buckets) 4 'int32)))
+          (unless (= at size) (error (string-append path ": there is more after the network")))
+          (list (cons 'rows rows) (cons 'bias bias) (cons 'threat threat) (cons 'first first) (cons 'first-bias first-bias) (cons 'skip skip) (cons 'second second) (cons 'second-bias second-bias)
+            (cons 'output output) (cons 'output-bias output-bias)))))
+
+    ;; Shifts right, as the engine's do: towards minus infinity.
+    (defun shifted (x by) (tfloor (t/ x (* 1.0 by))))
+    (defun activations (sums) (let ((x (tclamp sums 0.0 (* 1.0 sum-one)))) (cat (list (shifted (t+ x 32.0) 64) (shifted (t+ (t* x x) 262144.0) 524288)) 1)))
+
+    ;; The engine's evaluation of position-inputs (with threats if the network
+    ;; has them), in centipawns for the side to move.
+    (defun evaluate-exported (net batch)
+      (let* ((get (lambda (key) (cdr (assq key net)))) (hidden (car (shape (get 'bias)))) (half (quotient hidden 2)) (bucket (in-bucket batch)) (n (car (shape bucket))) (device (device (get 'bias)))
+             (range! (lambda (t) (when (or (< (item (tmin t)) -32768) (> (item (tmax t)) 32767)) (error "the comparison network's accumulator overflows")) t))
+             (accumulator (lambda (pieces threats)
+                            (let ((acc (range! (t+ (embedding-bag (get 'rows) (car pieces) (cadr pieces) 'sum) (get 'bias)))))
+                              (if (get 'threat) (index-add acc 1 (to-device (threat-columns hidden) device) (range! (embedding-bag (get 'threat) (car threats) (cadr threats) 'sum))) acc))))
+             (pairs (lambda (acc) (let ((c (tclamp acc 0.0 (* 1.0 row-one)))) (shifted (t+ (t* (narrow c 1 0 half) (narrow c 1 half half)) 256.0) 512))))
+             (a (cat (list (pairs (accumulator (in-pieces batch) (in-threats batch))) (pairs (accumulator (in-other-pieces batch) (in-other-threats batch)))) 1))
+             (own (lambda (all width) (gather all 1 (t+ (unsqueeze (t* bucket width) 1) (to-device (arange 0 width 1 'int64) device)))))
+             (first (own (matmul a (transpose (get 'first) 0 1)) first-width)) (skip (shifted (t+ (own (matmul a (transpose (get 'skip) 0 1)) 2) 8.0) 16))
+             (h0 (t+ (cat (list (narrow first 1 0 14) skip) 1) (index (get 'first-bias) bucket))) (a0 (activations h0))
+             (h1 (t+ (reshape (bmm (index (get 'second) bucket) (unsqueeze a0 2)) (list n second-width)) (index (get 'second-bias) bucket)))
+             (out (t+ (tsum (t* (cat (list a0 (activations h1)) 1) (index (get 'output) bucket)) 1) (index (get 'output-bias) bucket)))
+             (sum (t* (t+ (t* out (/ sum-one activation-one)) (t* (t- (index h0 '(all 14)) (index h0 '(all 15))) output-one)) score-scale)))
+        ;; Divided towards zero, as in C.
+        (t* (tsign sum) (tfloor (t/ (tabs sum) (* 1.0 sum-one output-one))))))))

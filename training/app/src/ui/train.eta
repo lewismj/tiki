@@ -1,0 +1,325 @@
+;;; ui/train.eta -- The Train page: the form of a new run on the left, a run's
+;;; progress in the middle, and its check and checkpoints on the right.
+
+(module ui.train
+  (import std.core std.collections std.chart std.ui common.core.text domain.runlog domain.options domain.script domain.tidy tiki.ui ui.session ui.parts ui.help)
+  (export live-panel setup-view monitor-view runs-table check-view networks-view bands-chart)
+  (begin
+
+    ;; --- the form ------------------------------------------------------
+
+    (defun field (s key label . props)
+      (apply ui:input label 'key (symbol->string key) 'value (form-ref s key) 'on-change (lambda (v) (form-set! s key v)) props))
+    (defun pair-of (a b) (ui:row 'flex 0 (ui:column a) (ui:column b)))
+    (defun flag (s key label) (ui:toggle label 'value (form-ref s key) 'on-change (lambda (v) (form-set! s key v))))
+
+    (define form-tabs '(("run" . "Run") ("data" . "Data") ("learning" . "Learning") ("checks" . "Checks")))
+
+    (defun setup-view (s)
+      (let ((tab (ui:get s 'form-tab)))
+        (ui:column
+          (ui:panel 'title "New run" 'info (help-in "train" "new-run") 'flex 0
+            ;; The tab's content is beside the bar: within it, it gets no height
+            ;; in a panel that is as tall as what it holds.
+            (ui:tabs form-tabs 'flex 0 'value tab 'on-change (lambda (v) (ui:set! s 'form-tab v)))
+            (cond ((string=? tab "data") (data-tab s)) ((string=? tab "learning") (learning-tab s)) ((string=? tab "checks") (checks-tab s)) (else (run-tab s))))
+          (plan-panel s))))
+
+    (defun run-tab (s)
+      (let ((start (form-ref s 'start)))
+        (list
+          (field s 'name "Name" 'placeholder "v12-768-threats")
+          (ui:select "Start from" '(("new" . "A new network") ("init" . "A checkpoint, as a new run (fine-tune)") ("resume" . "A checkpoint, to carry on its run"))
+            'value start 'on-change (lambda (v) (form-set! s 'start v)))
+          (if (string=? start "new")
+            #f
+            (path-row s "Checkpoint" (form-ref s 'checkpoint) 'file '(".pt") #f (lambda (p) (form-set! s 'checkpoint p))))
+          (field s 'hidden "Accumulator width" 'placeholder "768")
+          (flag s 'factoriser "Factoriser")
+          (flag s 'threats "Threat features"))))
+
+    (defun size-of-data (s path)
+      (let ((m (measured s path))) (cond ((not m) "\x2026;") ((eq? m 'missing) "Not there") (else (count-text (/ (car m) 68))))))
+    (defun without-at (xs i) (append (take i xs) (drop (+ i 1) xs)))
+
+    (defun data-tab (s)
+      (let* ((data (form-ref s 'data)) (shares (form-ref s 'shares))
+             (add! (lambda (ps) (form-set! s 'data (append data (filter (lambda (p) (not (member p data))) ps)))))
+             (share! (lambda (ps) (form-set! s 'shares (append shares (map (lambda (p) (cons p "0.10")) (filter (lambda (p) (not (assoc p shares))) ps)))))))
+        (list
+          (if (null? data)
+            (ui:text "No data yet." 'muted #t)
+            (tiki:list '(("Data" "wide") ("Positions" "right")) (map (lambda (p) (list p (size-of-data s p))) data)
+              'delete-label "Leave this out" 'on-delete (lambda (i) (form-set! s 'data (without-at data i))) 'flex 0))
+          (tiki:controls "Add data"
+            (list (list "folder" "Add folder" #f (lambda () (pick! s "Training data" 'folder '() (if (null? data) "" (last data)) add!)))
+              (list "add" "Add files" #f (lambda () (pick! s "Training data" 'files '(".bin" ".txt") (if (null? data) "" (last data)) add!)))) 'flex 0)
+          (ui:divider)
+          (ui:text "Fixed shares: files that make up a set part of every batch, whatever their size." 'muted #t)
+          (map-indexed
+            (lambda (i share)
+              (ui:row 'flex 0 'align "end" 'key (car share)
+                (ui:column (ui:text (base-name (car share))) (ui:text (string-append (base-name (parent-of (car share))) ", " (size-of-data s (car share))) 'muted #t))
+                (ui:column 'width 84 (ui:input "Share" 'value (cdr share) 'on-change (lambda (v) (form-set! s 'shares (map-indexed (lambda (n x) (if (= n i) (cons (car x) v) x)) shares)))))
+                (tiki:key "clear" "Remove" "" (lambda () (form-set! s 'shares (without-at shares i))))))
+            shares)
+          (tiki:key "add" "Add a share" "" (lambda () (pick! s "A file with a fixed share" 'files '(".bin") (if (null? shares) (if (null? data) "" (last data)) (car (last shares))) share!))))))
+
+    (defun learning-tab (s)
+      (let ((cosine (string=? "cosine" (form-ref s 'lr-schedule))))
+        (list
+          (pair-of (field s 'epochs "Epochs") (field s 'epoch-positions "Positions in an epoch" 'placeholder "170M; 0: all"))
+          (field s 'batch-size "Batch size")
+          (ui:select "Learning rate goes down" '(("cosine" . "Along a cosine, over the run") ("step" . "By ten times, every so many epochs"))
+            'value (form-ref s 'lr-schedule) 'on-change (lambda (v) (form-set! s 'lr-schedule v)))
+          (pair-of (field s 'lr "Learning rate") (if cosine (field s 'lr-min "Last learning rate") (field s 'lr-drop "Epochs between drops")))
+          (rate-chart s)
+          (pair-of (field s 'wdl "Weight of the game result" 'placeholder "0 to 1") (field s 'loss-power "Loss power" 'placeholder "2")))))
+
+    ;; The learning rate over the run, if the fields say one.
+    (defun rate-chart (s)
+      (let ((epochs (parse-count (form-ref s 'epochs))) (lr (number-of (form-ref s 'lr))) (low (number-of (form-ref s 'lr-min))) (every (parse-count (form-ref s 'lr-drop))))
+        (if (and epochs (> epochs 1) (<= epochs 2000) lr low every (> every 0))
+          (let ((xs (map (lambda (i) (+ i 1)) (iota epochs))))
+            (chart:plot 'height 120 'x (chart:axis "Epoch" 'format "int" 'min 1 'max epochs) 'y (chart:axis "Rate" 'format "num" 'zero #t)
+              (chart:line xs (map (lambda (e) (lr-at (form-ref s 'lr-schedule) lr low every epochs e)) xs) 'label "Learning rate" 'slot 0)))
+          #f)))
+
+    (defun checks-tab (s)
+      (list
+        (pair-of (field s 'validation "Held out for validation" 'placeholder "0.005") (field s 'validation-max "Positions validated"))
+        (path-row s "Network to compare with" (form-ref s 'reference-compare) 'file '(".nnue") #t (lambda (p) (form-set! s 'reference-compare p)))
+        (path-row s "Reference positions (blank: the trainer's own)" (form-ref s 'reference) 'file '(".txt") #t (lambda (p) (form-set! s 'reference p)))
+        (field s 'seed "Seed")
+        (field s 'extra "Other options of the trainer")))
+
+    (defun plan-panel (s)
+      (let* ((plan (plan-now s)) (problems (problems-now s)) (warnings (warnings-now s)) (machine (or (ui:get s 'machine) '())) (disk (of machine 'disk)) (busy (pair? (live-runs s)))
+             (row (lambda (label v text) (if v (list (cons label (text v))) '()))))
+        (ui:panel 'title "Plan" 'info (help-in "train" "plan") 'flex 0
+          (ui:kv
+            (append (row "Positions" (of plan 'positions) count-text)
+              (row "Passes over the data" (of plan 'passes) (lambda (p) (fixed p (if (< p 1) 2 1))))
+              (row (string-append "Time, as " (or (of plan 'speed-of) "")) (of plan 'seconds) duration-text)
+              (row "Networks and checkpoints" (of plan 'disk) (lambda (d) (string-append (size-text d) (if disk (string-append ", " (size-text (car disk)) " free") ""))))
+              (row "Shuffle buffer" (of plan 'memory) size-text)))
+          (if (and disk (of plan 'disk) (> (of plan 'disk) (car disk))) (ui:text "The disk does not have room for every epoch's files." 'tone "critical") #f)
+          (map (lambda (w) (ui:text w 'tone "warning")) warnings)
+          (if (null? problems) #f (map (lambda (p) (ui:text p 'tone "critical")) (take (min 4 (length problems)) problems)))
+          (ui:toggle "Show the command" 'value (ui:get s 'command) 'on-change (lambda (v) (ui:set! s 'command v)))
+          (if (ui:get s 'command)
+            (if (null? problems) (ui:markdown (string-append "```\n" (step-command (make-step (train-argv s (ui:get s 'form)))) "\n```")) (ui:text "Once the form is complete." 'muted #t))
+            #f)
+          (messages s)
+          (tiki:controls "Start"
+            (if busy
+              ;; Two at once share the GPU: that is asked about.
+              (list (list "forward" "Start after the current run" #f (lambda () (start-training! s #t)) "go") (list "play" "Start now, beside it" #f (lambda () (start-training! s #f)) "ask"))
+              (list (list "play" "Start" #f (lambda () (start-training! s #f)) "go")))
+            'flex 0))))
+
+    ;; --- a run ---------------------------------------------------------
+
+    (defun monitor-view (s)
+      (let* ((path (shown-run s)) (run (and path (find-run s path))) (job (and path (run-job s path))))
+        (cond ((and run (of run 'epoch)) (run-panel s run job))
+          (job (job-panel s job (base-name path) (help-in "train" "progress")))
+          (run (run-panel s run job))
+          (else (ui:panel 'title "Progress" 'info (help-in "train" "progress")
+                  (ui:text (cond ((not (runs-read? s)) "Reading the runs.") ((pair? (all-runs s)) "Every run is cleared from the list.") (else (string-append "No runs in " (nets-folder s) " yet."))) 'muted #t))))))
+
+    (defun loss-text (x) (if x (fixed x 6) "\x2013;"))
+
+    (defun run-panel (s run job)
+      (let* ((live (live? s run)) (status (run-status s run)) (best (run-best run)) (batch (of run 'batch)) (epoch (or (of run 'epoch) 0)) (total (run-total-epochs run)) (left (and live (run-seconds-left run)))
+             (last-epoch (run-last-epoch run)) (inside (and live batch (> epoch last-epoch))) (gpu (gpu-of s)) (failed (and job (not live) (not (job-running? job)) (member (job-state job) '("Failed" "Killed")))))
+        (ui:panel 'title (of run 'name) 'info (help-in "train" "progress")
+          (ui:row 'flex 0 'align "center"
+            (ui:text (string-append status (if (of run 'epoch) (string-append ", epoch " (number->string (if live epoch last-epoch)) " of " (number->string total)) "")
+                       (if (of run 'changed) (string-append ". Last written " (stamp-text (of run 'changed))) ""))
+              'tone (cond (live "good") ((string=? status "Stopped") "warning") (else "")))
+            (run-controls s run live))
+          (if failed (list (ui:text (if (string=? "Killed" (job-state job)) "It was killed, most likely because the machine ran out of memory. Restart it once there is room."
+                               (string-append "It failed with exit code " (number->string (of job 'exit)) ".")) 'tone "critical") (log-view s job)) #f)
+          (ui:progress "Run" 'value (run-fraction run)
+            'detail (string-append (fixed (* 100 (run-fraction run)) 1) "%" (if left (string-append ", " (duration-text (cdr left)) " left") "")))
+          (if live
+            (ui:progress (string-append "Epoch " (number->string epoch)) 'value (if inside (/ (car batch) (* 1.0 (max 1 (cadr batch)))) 0.0)
+              'detail (if left (string-append (duration-text (car left)) " left") ""))
+            #f)
+          (ui:row 'flex 0
+            (ui:column
+              (ui:kv (list (cons "Best validation loss" (if best (string-append (loss-text (caddr best)) ", epoch " (number->string (car best))) "\x2013;"))
+                       (cons "Last validation loss" (if (pair? (of run 'epochs)) (loss-text (caddr (car (of run 'epochs)))) "\x2013;"))
+                       (cons "Learning rate" (if (of run 'lr) (small-number (of run 'lr)) "\x2013;")))))
+            (ui:column
+              (ui:kv (list (cons "Speed" (if (pair? (of run 'rates)) (string-append (count-text (cadr (car (of run 'rates)))) " positions/s") "\x2013;"))
+                       (cons "An epoch takes" (if (run-epoch-seconds run) (duration-text (run-epoch-seconds run)) "\x2013;"))
+                       (if (and live gpu)
+                         (cons "GPU" (string-append (fixed (or (cadr gpu) 0) 0) "%, " (fixed (or (list-ref gpu 4) 0) 0) " \xb0;C"))
+                         (cons "Training data" (if (of run 'training) (count-text (of run 'training)) "\x2013;")))))))
+          (restart-row s run live)
+          (loss-chart run 260)
+          (speed-chart run))))
+
+    (defun run-controls (s run live)
+      (let ((path (of run 'path)))
+        (tiki:controls "This run"
+          (if live
+            (list
+              (if (stopper-of s path)
+                (list "play" "Keep training" #f (lambda () (cancel-stop! s path)))
+                (list "pause" "Stop after this epoch" #f (lambda () (stop-after! s run))))
+              (list "stop" "Stop now" #f (lambda () (stop-run! s path)) "ask"))
+            (append
+              (if (starting-job s path) (list (list "stop" "Stop" #f (lambda () (stop-run! s path)) "ask")) '())
+              (list (list "open" "Use its settings" #f (lambda () (use-settings! s run)))
+              (list "forward" "Fine-tune" #f (lambda () (fine-tune! s run (ui:get s 'epoch)))))))
+          'flex 0)))
+
+    ;; Stopping, and starting again from the epoch of one's choice.
+    (defun restart-row (s run live)
+      (let ((epochs (checkpoint-epochs run)) (now (restart-epoch s run)) (total (run-total-epochs run)))
+        (if (or (null? epochs) (starting-job s (of run 'path))) #f
+          (let* ((others (any? (lambda (r) (not (equal? (of r 'path) (of run 'path)))) (live-runs s))) (later (filter (lambda (e) (> e now)) epochs)) (name (if live "Stop and restart" "Restart")))
+            (ui:column 'flex 0
+              (ui:row 'flex 0 'align "end"
+                (ui:column
+                  (ui:select "Restart from the end of" (map (lambda (e) (cons (number->string e) (string-append "Epoch " (number->string e) (if (= e (car epochs)) ", the last saved" "")))) epochs)
+                    'value (number->string now) 'on-change (lambda (v) (ui:set! s 'epoch (string->number v)))))
+                (tiki:controls "Restart"
+                  (append
+                    (if (>= now total) '()
+                      (list (list "retry" (if others (string-append name " after the current run") name) #f (lambda () (restart-run! s run now others)) (if (or live (pair? later)) "ask" "go"))))
+                    (list (list "open" "Change settings first" #f (lambda () (edit-resume! s run now)))))
+                  'flex 0))
+              (cond
+                ((>= now total) (ui:text "That is its last epoch: change its settings to train further, or fine-tune from it." 'muted #t))
+                (live (ui:text (string-append "Stops it now, losing what epoch " (number->string (or (of run 'epoch) 0)) " has trained so far, and carries on from epoch " (number->string (+ now 1)) ".") 'muted #t))
+                ((pair? later) (ui:text (string-append "Epochs " (number->string (+ now 1)) " to " (number->string (car epochs)) " are trained again, and their files written over.") 'tone "warning"))
+                (else (ui:text (string-append "Carries on from epoch " (number->string (+ now 1)) " with the same settings.") 'muted #t))))))))
+
+    ;; The validation loss after each epoch, and the training loss all through
+    ;; it, as often as the trainer reports it: so the line grows as it trains.
+    (defun loss-chart (run height)
+      (let ((epochs (run-epochs run)) (losses (reverse (of run 'losses))))
+        (if (< (length losses) 2)
+          (ui:text "Losses show once the first epoch is under way." 'muted #t)
+          (chart:plot 'title "Loss" 'height height 'x (chart:axis "Epochs done" 'format "num" 'min 0 'max (car (last losses))) 'y (chart:axis "Loss" 'format "num")
+            (if (> (length epochs) 1)
+              (chart:line (map car epochs) (map caddr epochs) 'label "Validation" 'slot 0 'width 3)
+              ;; A single epoch is no line yet, but is worth a mark.
+              (chart:points (map (lambda (e) (hash-map "epoch" (car e) "loss" (caddr e))) epochs) 'x "epoch" 'y "loss" 'key "epoch" 'series "Validation" 'slot 0))
+            (chart:line (map car losses) (map cadr losses) 'label "Training" 'slot 1)))))
+
+    ;; A run in progress, for the home screen.
+    (defun live-panel (s run)
+      (let ((left (run-seconds-left run)) (best (run-best run)))
+        (ui:panel 'title (string-append (of run 'name) " is training") 'flex 0
+          (ui:progress (string-append "Epoch " (number->string (or (of run 'epoch) 0)) " of " (number->string (run-total-epochs run))) 'value (run-fraction run)
+            'detail (string-append (if best (string-append "best validation " (loss-text (caddr best)) ", ") "") (if left (string-append (duration-text (cdr left)) " left") "")))
+          (loss-chart run 260)
+          (tiki:key "open" "Open" "" (lambda () (show-run! s (of run 'path)) (go-to-page! s "train"))))))
+
+    (defun speed-chart (run)
+      (let ((rates (reverse (of run 'rates))))
+        (if (< (length rates) 2) #f
+          (chart:plot 'title "Speed" 'height 150 'x (chart:axis "Epochs done" 'format "num" 'min 0 'max (car (last rates))) 'y (chart:axis "Positions/s" 'format "int" 'zero #t)
+            (chart:line (map car rates) (map cadr rates) 'label "Positions a second" 'slot 2)))))
+
+    (defun runs-table (s)
+      (let* ((runs (listed-runs s)) (paths (map (lambda (r) (of r 'path)) runs)) (cleared (map (lambda (r) (of r 'path)) (cleared-runs s))) (choosing (choosing? s)))
+        (if (null? (all-runs s)) #f
+          (ui:panel 'title "Runs" 'info (help-in "train" "runs") 'flex 0
+            (if (null? runs) (ui:text "Every run is cleared." 'muted #t)
+              (tiki:list '(("Run" "wide") ("Epochs" "right") ("Best loss" "right") ("Changed" "left") ("Size" "right") ("" "left"))
+                (map (lambda (r)
+                       (list (of r 'name) (string-append (number->string (run-last-epoch r)) " / " (number->string (run-total-epochs r))) (loss-text (let ((b (run-best r))) (and b (caddr b))))
+                         (stamp-text (of r 'changed)) (size-text (run-bytes r)) (if (member (of r 'path) cleared) "Cleared" (run-status s r))))
+                  runs)
+                'selected (if choosing (filter (lambda (i) (member (list-ref paths i) (ui:get s 'ticked))) (iota (length runs))) (place-of (shown-run s) paths))
+                'on-select (lambda (i) (let ((p (list-ref paths i))) (if (choosing? s) (tick! s p) (show-run! s p)))) 'max-height 320 'flex 0))
+            (if choosing (chosen-view s cleared)
+              (tiki:controls "Runs" (append (if (> (length runs) (length cleared)) (list (list "clear" "Clear old runs" #f (lambda () (clear-old! s)))) '()) (list (list "check" "Choose runs" #f (lambda () (choose-runs! s #t))))) 'flex 0))
+            (if (null? cleared) #f
+              (ui:toggle (string-append "Show cleared runs (" (number->string (length cleared)) ")") 'value (ui:get s 'show-cleared) 'on-change (lambda (v) (ui:set! s 'show-cleared v))))))))
+
+    ;; What can be done with the runs that are ticked.
+    (defun chosen-view (s cleared)
+      (let* ((runs (ticked-runs s)) (all (all-runs s)) (total (lambda (f) (foldl (lambda (n r) (+ n (f r))) 0 runs))) (older (total (lambda (r) (older-bytes r all)))) (paths (map (lambda (r) (of r 'path)) runs))
+             (back (filter (lambda (r) (member (of r 'path) cleared)) runs)) (needed (filter (lambda (x) (> (cdr x) 0)) (map (lambda (r) (cons (of r 'name) (length (filter (lambda (o) (not (member (of o 'path) paths))) (runs-needing r all))))) runs)))
+             (done (list "back" "Done choosing" #f (lambda () (choose-runs! s #f)))))
+        (ui:column 'flex 0
+          (if (null? runs) (ui:text "Press the runs to choose them." 'muted #t)
+            (ui:text (string-append (number->string (length runs)) " chosen, with " (size-text (total run-bytes)) " of checkpoints and networks; " (size-text older) " of that is from before their last epochs.")))
+          (map (lambda (x) (ui:text (string-append (car x) ": " (number->string (cdr x)) (if (= 1 (cdr x)) " other run" " other runs") " began from it or is compared with it.") 'tone "warning")) needed)
+          (tiki:controls "Chosen runs"
+            (if (null? runs) (list done)
+              (append
+                (list (list "clear" "Clear these" #f (lambda () (clear-runs! s runs)))
+                  (list "clear" "Clear the others" #f (lambda () (clear-runs! s (filter (lambda (r) (not (member (of r 'path) paths))) (listed-runs s))))))
+                (if (null? back) '() (list (list "open" "Bring back" #f (lambda () (bring-back! s back)))))
+                (if (= older 0) '() (list (list "stop" "Delete all but the last epoch" #f (lambda () (trim-runs! s runs)) "ask")))
+                (list (list "stop" (string-append "Delete " (if (= 1 (length runs)) "this run" (string-append "these " (number->string (length runs)) " runs"))) #f (lambda () (delete-runs! s runs)) "ask") done)))
+            'flex 0))))
+
+    ;; --- the check against another network ------------------------------
+
+    (define set-names '(("all" . "All") ("lichess" . "Lichess") ("fishtest" . "Fishtest")))
+
+    ;; The rank correlation with Stockfish's scores, less the compared
+    ;; network's, by epoch: a line for each band of |score|.
+    (defun bands-chart (run name)
+      (let* ((checks (reverse (of run 'checks))) (base (run-metric (of run 'compare) name 'rank)))
+        (chart:plot 'title (if base "Rank, against the other network" "Rank") 'height 230 'x (chart:axis "Epoch" 'format "int" 'min 1 'max (max 6 (car (last checks)))) 'y (chart:axis (if base "Difference" "Correlation") 'format "num")
+          (map-indexed
+            (lambda (i band)
+              (chart:line (map car checks)
+                (map (lambda (c) (let* ((r (run-metric (cdr c) name 'rank)) (v (and r (list-ref r i))) (b (if base (list-ref base i) 0))) (if (and v b) (- v b) #f))) checks)
+                'label band 'slot i))
+            bands))))
+
+    (defun check-view (s)
+      (let* ((path (shown-run s)) (run (and path (find-run s path))) (checks (if run (of run 'checks) '())))
+        (ui:panel 'title "Check against Stockfish's scores" 'info (help-in "train" "check") 'flex 0
+          (if (null? checks)
+            (ui:text "Shows after the first epoch of a run that has reference positions." 'muted #t)
+            (let* ((names (map car (cdr (car checks)))) (name (if (member (ui:get s 'check-set) names) (ui:get s 'check-set) (if (null? names) "all" (car names))))
+                   (picked (assoc (ui:get s 'epoch) checks)) (check (or picked (car checks))) (compare (of run 'compare)))
+              (list
+                (ui:tabs (filter (lambda (t) (member (car t) names)) set-names) 'flex 0 'value name 'on-change (lambda (v) (ui:set! s 'check-set v)))
+                (if (> (length checks) 1) (bands-chart run name) #f)
+                (ui:text (string-append "Epoch " (number->string (car check)) (if (config-of run "reference_compare") (string-append ", and " (option-text (of run 'config) "reference_compare")) "") ", by |score|") 'muted #t)
+                (tiki:list (cons '("" "wide") (map (lambda (b) (list b "right")) bands))
+                  (apply append
+                    (map (lambda (m)
+                           (let ((mine (run-metric (cdr check) name (cadr m))) (other (run-metric compare name (cadr m)))
+                                 (cells (lambda (label four) (cons label (map (lambda (x) (if x (fixed x (caddr m)) "\x2013;")) four)))))
+                             (append (if (pair? mine) (list (cells (car m) mine)) '()) (if (pair? other) (list (cells "  compared" other)) '()))))
+                      '(("Rank" rank 3) ("Scale" scale 2) ("Calibration" calib 2))))
+                  'flex 0)))))))
+
+    ;; --- the networks of a run -----------------------------------------
+
+    (defun networks-view (s)
+      (let* ((path (shown-run s)) (run (and path (find-run s path))))
+        (if (not run) #f
+          (let* ((files (reverse (or (of run 'files-of) '()))) (losses (of run 'epochs)) (best (run-best run)) (config (or (of run 'config) '())))
+            (list
+              (ui:panel 'title "Networks" 'info (help-in "train" "networks") 'flex 0
+                (if (null? files)
+                  (ui:text "None saved yet: one is written after each epoch." 'muted #t)
+                  (tiki:list '(("Epoch" "right") ("Validation" "right") ("" "wide") ("Size" "right"))
+                    (map (lambda (f)
+                           (let ((e (assoc (car f) losses)))
+                             (list (number->string (car f)) (loss-text (and e (caddr e)))
+                               (string-append (if (and best (= (car best) (car f))) "Best" "") (if (cadr f) "" " No checkpoint") (if (caddr f) "" " No network")) (size-text (+ (or (cadr f) 0) (or (caddr f) 0))))))
+                      files)
+                    'selected (place-of (ui:get s 'epoch) (map car files)) 'on-select (lambda (i) (ui:set! s 'epoch (car (list-ref files i)))) 'max-height 240 'flex 0))
+                (ui:text (if (ui:get s 'epoch) (string-append "Fine-tune and Restart begin from epoch " (number->string (ui:get s 'epoch)) ".") "Choose one to fine-tune or restart from it, not the last.") 'muted #t))
+              (ui:panel 'title "How it was trained" 'info (help-in "train" "settings") 'flex 0
+                (let ((said (filter (lambda (r) (not (string=? "" (caddr r)))) (map (lambda (o) (list (car o) (cadr o) (option-text config (car o)))) option-labels))) (long '("data" "share" "init" "reference_compare")))
+                  (list
+                    ;; A long value would squeeze the labels of ui:kv.
+                    (map (lambda (r) (ui:column 'flex 0 'key (car r) (ui:text (cadr r) 'muted #t) (ui:text (caddr r)))) (filter (lambda (r) (member (car r) long)) said))
+                    (ui:kv (map (lambda (r) (cons (cadr r) (caddr r))) (filter (lambda (r) (not (member (car r) long))) said)))))))))))))

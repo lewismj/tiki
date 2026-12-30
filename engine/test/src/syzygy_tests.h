@@ -10,5 +10,6 @@ void test_syzygy_root_restriction_only_at_the_root();
 void test_syzygy_probe_limit();
 void test_syzygy_search_plays_the_win();
 void test_syzygy_search_scores_tablebase_wins();
+void test_syzygy_datagen_ends_in_the_tables();
 
 #endif

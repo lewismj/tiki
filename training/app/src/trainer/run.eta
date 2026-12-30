@@ -1,0 +1,143 @@
+;;; trainer/run.eta -- A whole training run, as train_streaming.py does one and
+;;; with the same log, which is what the app follows it by
+;;; (domain/runlog.eta): keep the two in step.
+;;;
+;;; An epoch is so many positions, or a pass over the data; after each come
+;;; validation, a checkpoint, the engine's network and the reference check.
+
+(module trainer.run
+  (import std.core std.collections std.fs std.io std.log std.math std.os std.regex std.time std.torch common.core.text data.files domain.places actor.shell
+    trainer.arguments trainer.records trainer.features trainer.network trainer.loader trainer.positions trainer.export trainer.reference trainer.checkpoint)
+  (export run-training validate)
+  (begin
+
+    ;; Batches between looks at the clock: each waits for the GPU to catch up.
+    (define look-every 16)
+    (define say-ms 20000)
+
+    ;; `args` is parse-arguments' alist; its paths may be Linux ones.
+    (defun run-training (args)
+      (let* ((a (lambda (name) (arg args name))) (distro (if (any? (lambda (p) (and (string? p) (regex:search "^/(?!mnt/[a-z]/)" p))) (all-paths args)) (default-distro) ""))
+             (here (lambda (path) (here-path path (windows?) distro))) (device (or (a "device") (if (gpu-available?) "cuda" "cpu"))) (args (replaced args "device" device)) (out (a "out")))
+        (for-each (lambda (name) (let ((p (a name))) (when (and p (not (string=? p "")) (not (file-exists? (here p)))) (error (string-append "there is no " p))))) '("reference" "reference_compare" "resume" "init"))
+        (make-folders! (here out))
+        ;; The buffers are far larger than the GPU: what goes there is sent.
+        (set-default-device! "cpu")
+        (let* ((log (make-log (here (under out "train.log")))) (say! (lambda (text) (log text) (say text))))
+          (say (string-append "Training on " device (if (starts-with? device "cuda") (string-append " (" (gpu-name) ")") "")))
+          (log (string-append "start (streaming): " (arguments->literal args)))
+          (let* ((data (open-data args here say!)) (net (new-network (a "hidden") (a "factoriser") (a "threats") (a "seed") device)) (optimiser (adam (map cdr net) (a "lr")))
+                 (start (starting-point args here net optimiser say!)) (schedule (car start)) (first (cdr start)) (batch (a "batch_size"))
+                 ;; Another order when resuming, not the first epochs' again.
+                 (loader (start-loader data (a "buffer") batch (+ (* 1000003 (a "seed")) first)))
+                 (batches (quotient (+ (if (> (a "epoch_positions") 0) (a "epoch_positions") (data-pass-count data)) batch -1) batch))
+                 (held (aside validation-ranges data (a "validation_max") (a "seed"))) (held-count (item (tsum (t- (index held '(all 2)) (index held '(all 1))))))
+                 (tables (aside make-tables device)) (constants (network-constants net device)))
+            (say! (string-append (grouped batches) " batches of " (grouped batch) " per epoch (" (fixed (/ (* 1.0 batches batch) (data-training-count data)) 2) " passes), validating " (grouped held-count) " positions"))
+            (let ((reference (open-reference args here tables say!)) (epochs (a "epochs")) (threats (a "threats")) (wdl (a "wdl")) (power (a "loss_power")))
+              (let loop ((epoch first))
+                (when (<= epoch epochs)
+                  (let* ((began (time:monotonic-ms)) (rate (schedule-rate schedule epoch)) (label (string-append "epoch " (number->string epoch))) (name (under out (string-append "tiki-" (number->string epoch)))))
+                    (set-optim-lr! optimiser rate)
+                    (log (string-append label ": started, lr " (general rate)))
+                    (let* ((trained (train-epoch net constants optimiser tables loader batches threats wdl power
+                                      (lambda (text) (log (string-append label " train: " text)))
+                                      (lambda (part text left) (say (string-append (fixed (* 100 (/ (+ (- epoch 1) part) epochs)) 1) "% of the run, " label ": " text ", " (duration-text left) " left in it")))))
+                           (checked (validate net constants tables (validation-reader data held batch) threats wdl power)))
+                      (save-checkpoint! (here (string-append name ".pt")) net optimiser schedule epoch)
+                      (export-network! net (here (string-append name ".nnue")))
+                      (say! (string-append label ": train " (fixed trained 6) ", validation " (fixed (car checked) 6) (if (= power 2) "" (string-append " (MSE " (fixed (cdr checked) 6) ")")) ", lr " (general rate)
+                              ", " (number->string (exact (round (/ (- (time:monotonic-ms) began) 1000.0)))) "s -> " name ".nnue")))
+                    (when reference (for-each say! (report-lines reference net constants)))
+                    (loop (+ epoch 1)))))
+              (log "finished"))))))
+
+    (defun all-paths (args) (append (arg args "data") (map car (arg args "share")) (map (lambda (n) (arg args n)) '("out" "reference" "reference_compare" "resume" "init"))))
+    (defun replaced (args name v) (map (lambda (a) (if (string=? name (car a)) (cons name v) a)) args))
+
+    (defun say (text) (write-string text) (newline))
+    ;; Appends a line, with the time, to the log at `path`.
+    (defun make-log (path)
+      (let ((l (log:make-logger "train" (list (log:make-file-sink path)))))
+        (log:set-pattern! l "%Y-%m-%d %H:%M:%S %v")
+        (lambda (text) (log:info l text) (log:flush! l))))
+
+    ;; --- before the first epoch ----------------------------------------
+
+    (defun open-data (args here say!)
+      (let* ((paths (data-files (arg args "data") here)) (bins (distinct (map (lambda (p) (binary-of p here say!)) paths))) (shares (map (lambda (s) (cons (car s) (number-of (cadr s)))) (arg args "share"))))
+        (when (null? bins) (error "there are no .bin or .txt files in --data"))
+        (for-each
+          (lambda (s)
+            (unless (file-exists? (here (car s))) (error (string-append "--share: there is no " (car s))))
+            (when (or (member (car s) bins) (> (length (filter (lambda (x) (string=? (car x) (car s))) shares)) 1)) (error (string-append "--share: " (car s) " is in --data too, or given twice"))))
+          shares)
+        (let ((data (aside (lambda () (make-data (append bins (map car shares)) here (arg args "validation") (arg args "seed") shares)))))
+          (when (= 0 (data-training-count data)) (error "there are no training positions in --data"))
+          (say! (apply string-append (number->string (+ (length bins) (length shares))) " file(s): " (grouped (data-training-count data)) " training positions, " (grouped (data-validation-count data)) " validation (whole games)"
+                  (map (lambda (s) (string-append "; " (car s) " = " (fixed (* 100 (cdr s)) 1) "% of training positions")) shares)))
+          data)))
+
+    (defun distinct (xs) (reverse (foldl (lambda (out x) (if (member x out) out (cons x out))) '() xs)))
+
+    ;; The .bin file for one of the data files: a .txt is converted to one
+    ;; beside it, unless that is there and newer.
+    (defun binary-of (path here say!)
+      (let ((m (regex:search "^(.*)[.]txt$" path)))
+        (if (not m) path
+          (let* ((bin (string-append (regex-match-group m 1) ".bin")) (began (time:monotonic-ms)))
+            (unless (and (file-exists? (here bin)) (>= (fs:file-modification-time (here bin)) (fs:file-modification-time (here path))))
+              (say (string-append "Converting " path))
+              (let* ((next 0) (n (convert-text! (here path) (here bin)
+                                   (lambda (done) (when (> (time:monotonic-ms) next) (set! next (+ (time:monotonic-ms) say-ms)) (say (string-append "  " (grouped done) " positions")))))))
+                (say! (string-append "converted " path ": " (grouped n) " positions, " (number->string (exact (round (/ (- (time:monotonic-ms) began) 1000.0)))) "s"))))
+            bin))))
+
+    ;; (schedule . first epoch), having put a checkpoint's weights in `net`.
+    (defun starting-point (args here net optimiser say!)
+      (let* ((a (lambda (name) (arg args name))) (new (new-schedule (a "lr_schedule") (a "lr") (a "lr_min") (a "lr_drop") (a "epochs"))) (from (or (a "resume") (a "init"))) (checkpoint (and from (read-checkpoint (here from)))) (epoch (and from (hash-map-ref checkpoint "epoch"))))
+        (when from (load-network! net (hash-map-ref checkpoint "model") (a "init")))
+        (cond ((a "resume")
+               (restore-optimiser! optimiser checkpoint)
+               (say! (string-append "resumed from " from " at epoch " (number->string (+ epoch 1))))
+               (cons (restore-schedule checkpoint (a "lr_schedule")) (+ epoch 1)))
+          (from (say! (string-append "initialised from " from " (its epoch " (number->string epoch) ")")) (cons new 1))
+          (else (cons new 1)))))
+
+    (defun open-reference (args here tables say!)
+      (let ((path (arg args "reference")) (compare (arg args "reference_compare")))
+        (if (string=? path "") #f
+          (let ((ref (aside read-reference (here path) (and compare (here compare)) compare tables)))
+            (say! (string-append "reference: " (grouped (reference-count ref)) " positions from " path (if compare (string-append ", compared with " compare) "")))
+            (for-each say! (compare-lines ref))
+            ref))))
+
+    ;; --- an epoch ------------------------------------------------------
+
+    ;; Trains on `batches` batches; the mean loss. `log` is given a line every
+    ;; tenth of them, `tell` (part text seconds-left) every so often.
+    (defun train-epoch (net constants optimiser tables loader batches threats wdl power log tell)
+      (let ((began (time:monotonic-ms)) (every (max 1 (quotient batches 10))) (total (to-device (from-list '(0.0) 'float32) (hash-map-ref tables 'device))))
+        (let loop ((n 1) (positions 0) (next (+ (time:monotonic-ms) say-ms)))
+          (let* ((rows (next-rows! loader)) (batch (batch-inputs tables rows threats)) (loss (loss-of (evaluate net constants batch) batch wdl power)) (positions (+ positions (car (shape rows)))))
+            (optim-zero-grad! optimiser)
+            (backward loss)
+            (step! optimiser)
+            (clip-network! net)
+            (add! total (detach loss))
+            (let* ((log? (= 0 (modulo n every))) (look? (or log? (= n batches) (= 0 (modulo n look-every)))) (mean (if look? (/ (item total) n) #f)) (now (time:monotonic-ms)) (seconds (max 0.001 (/ (- now began) 1000.0)))
+                   (text (lambda () (string-append "batch " (number->string n) "/" (number->string batches) ", loss " (fixed mean 6) ", " (grouped (/ positions seconds)) " positions/s"))) (tell? (and look? (>= now next))))
+              (when (and look? (not (= mean mean))) (error "the loss is not a number: the training has diverged"))
+              (when log? (log (text)))
+              (when tell? (tell (/ n (* 1.0 batches)) (text) (* seconds (/ (- batches n) (* 1.0 n)))))
+              (if (= n batches) mean (loop (+ n 1) positions (if tell? (+ now say-ms) next))))))))
+
+    ;; (loss . mean squared error) over the batches of `read!`: a mean of theirs.
+    (defun validate (net constants tables read! threats wdl power)
+      (with-no-grad
+        (lambda ()
+          (let loop ((n 0) (loss 0.0) (squared 0.0))
+            (let ((rows (read!)))
+              (if (not rows)
+                (cons (/ loss (max 1 n)) (/ squared (max 1 n)))
+                (let* ((batch (batch-inputs tables rows threats)) (out (evaluate net constants batch)) (l (item (loss-of out batch wdl power)))) (loop (+ n 1) (+ loss l) (+ squared (if (= power 2) l (item (loss-of out batch wdl 2))))))))))))))

@@ -1,0 +1,124 @@
+;;; trainer/network.eta -- The network that is trained, the same as
+;;; tiki_nnue/model.py, which says why it is as it is:
+;;;
+;;;   accumulator = bias + the rows of the active features, for each side
+;;;   a  = for both sides, the accumulator's halves clamped to 0..1, multiplied
+;;;   h0 = first layer of the bucket (a), 16 wide; a0 = h0 clamped, and squared
+;;;   h1 = second layer of the bucket (a0), 32 wide; a1 likewise
+;;;   out = output of the bucket (a0 a1) + h0[14] - h0[15], in units of 400 cp
+;;;
+;;; Its parameters are an association list, in the order and by the names that
+;;; PyTorch gives model.py's, so checkpoints and optimiser states are shared.
+
+(module trainer.network
+  (import std.core std.collections std.math std.torch std.random trainer.features)
+  (export score-scale first-width second-width threat-width weight-limit threat-limit row-limit new-network load-network! network-hidden network-param network-has? network-constants
+    evaluate loss-of clip-network! feature-rows first-weights first-biases threat-columns)
+  (begin
+
+    (define score-scale 400)
+    (define first-width 16)
+    (define second-width 32)
+    (define output-width 96)
+    ;; A threat row adds to the first 128 pairs of the accumulator.
+    (define threat-width 256)
+
+    ;; Limits that keep what is quantised (trainer/export.eta) in range.
+    (define row-limit 1.98)
+    (define weight-limit (/ 127.0 64.0))
+    (define threat-limit (/ 127.0 255.0))
+
+    (defun network-param (net name) (let ((hit (assq name net))) (if hit (cdr hit) (error (string-append "the network has no " (symbol->string name))))))
+    (defun network-has? (net name) (if (assq name net) #t #f))
+    (defun network-hidden (net) (car (shape (network-param net 'ft_bias))))
+
+    (defun new-network (hidden factoriser threats seed device)
+      (let* ((g (random:new seed)) (normal (lambda (shp std) (t* (randn shp 'float32 g) std))) (zero (lambda shp (zeros shp 'float32)))
+             ;; Every bucket starts the same, and the buckets' own first layers,
+             ;; the shared rows and the threat rows at zero.
+             (same (lambda (t) (contiguous (expand (unsqueeze t 0) (cons output-buckets (shape t)))))))
+        (map (lambda (e) (cons (car e) (parameter (to-device (cadr e) device))))
+          (append
+            (list (list 'ft_bias (zero hidden)) (list 'l2_weight (same (normal (list second-width (* 2 first-width)) (/ 1.0 (sqrt (* 2 first-width))))))
+              (list 'l2_bias (full (list output-buckets second-width) 0.25 'float32)) (list 'out_weight (same (normal (list output-width) (/ 1.0 (sqrt output-width)))))
+              (list 'out_bias (zero output-buckets)) (list 'ft.weight (normal (list piece-inputs hidden) 0.05)) (list 'l1.weight (zero (* output-buckets first-width) hidden))
+              (list 'l1.bias (zero (* output-buckets first-width))) (list 'l1_shared.weight (normal (list first-width hidden) (/ 2.0 (sqrt hidden)))) (list 'l1_shared.bias (full (list first-width) 0.25 'float32)))
+            (if factoriser (list (list 'factor.weight (zero piece-squares hidden))) '())
+            (if threats (list (list 'threat.weight (zero threat-inputs threat-width))) '())))))
+
+    ;; A checkpoint's weights, a hash map with string keys, into `net`. With
+    ;; `new-threats` a checkpoint without threat rows leaves them as they are.
+    (defun load-network! (net saved new-threats)
+      (let ((there (lambda (name) (hash-map-ref saved name #f))))
+        (unless (and (there "l1.weight") (there "l1_shared.weight") (there "l2_weight") (there "ft.weight") (= piece-inputs (car (shape (there "ft.weight")))))
+          (error "the checkpoint is of another layer stack or feature set: it can't be used with this trainer"))
+        (let ((width (cadr (shape (there "l1.weight")))))
+          (unless (= width (network-hidden net)) (error (string-append "the checkpoint's accumulator is " (number->string width) " wide, this run's " (number->string (network-hidden net))))))
+        (unless (eq? (if (there "factor.weight") #t #f) (network-has? net 'factor.weight)) (error (string-append "the checkpoint was trained " (if (there "factor.weight") "with" "without") " --factoriser")))
+        (when (and (there "threat.weight") (not (network-has? net 'threat.weight))) (error "the checkpoint was trained with --threats"))
+        (when (and (not (there "threat.weight")) (network-has? net 'threat.weight) (not new-threats))
+          (error "the checkpoint was trained without --threats (start a threat model from it with --init)"))
+        (for-each
+          (lambda (e)
+            (let ((t (there (symbol->string (car e)))))
+              (cond ((and (not t) (eq? (car e) 'threat.weight)) #f)
+                ((not t) (error (string-append "the checkpoint has no " (symbol->string (car e)))))
+                ((not (equal? (shape t) (shape (cdr e)))) (error (string-append "the checkpoint's " (symbol->string (car e)) " has another shape")))
+                (else (copy! (cdr e) t)))))
+          net)
+        net))
+
+    ;; --- evaluating ----------------------------------------------------
+
+    (defun threat-columns (hidden) (let ((half (quotient threat-width 2)) (side (quotient hidden 2))) (cat (list (arange 0 half 1 'int64) (arange side (+ side half) 1 'int64)) 0)))
+    ;; What evaluate needs besides the parameters, on the device.
+    (defun network-constants (net device) (cons (to-device (threat-columns (network-hidden net)) device) (to-device (arange 0 first-width 1 'int64) device)))
+
+    ;; Each feature's row, its own and that shared by the king buckets.
+    (defun feature-rows (net)
+      (let ((own (network-param net 'ft.weight)) (hidden (network-hidden net)))
+        (if (network-has? net 'factor.weight) (reshape (t+ (reshape own (list king-buckets piece-squares hidden)) (network-param net 'factor.weight)) (list piece-inputs hidden)) own)))
+    ;; Each bucket's first layer, its own and the shared one.
+    (defun first-weights (net) (t+ (reshape (network-param net 'l1.weight) (list output-buckets first-width (network-hidden net))) (network-param net 'l1_shared.weight)))
+    (defun first-biases (net) (t+ (reshape (network-param net 'l1.bias) (list output-buckets first-width)) (network-param net 'l1_shared.bias)))
+
+    (defun clamped (x) (tclamp x 0.0 1.0))
+    (defun activations (x) (let ((c (clamped x))) (cat (list c (t* (t* c c) (/ 127.0 128.0))) 1)))
+
+    ;; The evaluations of a batch (trainer/features.eta), in units of score-scale.
+    (defun evaluate (net constants batch)
+      (let* ((get (lambda (name) (network-param net name))) (rows (feature-rows net)) (hidden (network-hidden net)) (half (quotient hidden 2)) (bucket (in-bucket batch)) (n (car (shape bucket)))
+             (accumulator (lambda (pieces threats)
+                            (let ((acc (t+ (embedding-bag rows (car pieces) (cadr pieces) 'sum) (get 'ft_bias))))
+                              (if (network-has? net 'threat.weight) (index-add acc 1 (car constants) (embedding-bag (get 'threat.weight) (car threats) (cadr threats) 'sum)) acc))))
+             (pairs (lambda (acc) (t* (clamped (narrow acc 1 0 half)) (clamped (narrow acc 1 half half)))))
+             (a (cat (list (pairs (accumulator (in-pieces batch) (in-threats batch))) (pairs (accumulator (in-other-pieces batch) (in-other-threats batch)))) 1))
+             (layer (lambda (w b) (t+ (matmul a (transpose (get w) 0 1)) (get b))))
+             ;; Every bucket's first layer at once, then each position's own.
+             (h0 (t+ (gather (layer 'l1.weight 'l1.bias) 1 (t+ (unsqueeze (t* bucket first-width) 1) (cdr constants))) (layer 'l1_shared.weight 'l1_shared.bias)))
+             (a0 (activations h0)) (h1 (t+ (reshape (bmm (index (get 'l2_weight) bucket) (unsqueeze a0 2)) (list n second-width)) (index (get 'l2_bias) bucket)))
+             (out (t+ (tsum (t* (cat (list a0 (activations h1)) 1) (index (get 'out_weight) bucket)) 1) (index (get 'out_bias) bucket))) (unit (lambda (i) (index h0 (list 'all i)))))
+        (t+ out (t- (unit 14) (unit 15)))))
+
+    ;; The mean of |error| ^ power between win probabilities: the network's,
+    ;; and the search score's mixed with `wdl` of the game's result.
+    (defun loss-of (output batch wdl power)
+      (let* ((score (sigmoid (t/ (in-score batch) (* 1.0 score-scale)))) (target (if (= wdl 0) score (t+ (t* score (- 1.0 wdl)) (t* (in-result batch) wdl)))) (off (t- (sigmoid output) target)))
+        (mean (if (= power 2) (tsquare off) (tpow (tabs off) power)))))
+
+    ;; --- keeping it in range -------------------------------------------
+
+    ;; Where a layer is a sum, the sum is what is limited: the shared part,
+    ;; then each own part moved to bring its sum in.
+    (defun clip-sum! (own shared limit shp)
+      (clamp! shared (- limit) limit)
+      (with-no-grad (lambda () (let ((view (reshape own shp))) (copy! view (t- (tclamp (t+ view shared) (- limit) limit) shared))))))
+
+    (defun clip-network! (net)
+      (let ((get (lambda (name) (network-param net name))) (hidden (network-hidden net)) (limit! (lambda (t limit) (clamp! t (- limit) limit))))
+        (if (network-has? net 'factor.weight) (clip-sum! (get 'ft.weight) (get 'factor.weight) row-limit (list king-buckets piece-squares hidden)) (limit! (get 'ft.weight) row-limit))
+        (limit! (get 'ft_bias) row-limit)
+        (when (network-has? net 'threat.weight) (limit! (get 'threat.weight) threat-limit))
+        (clip-sum! (get 'l1.weight) (get 'l1_shared.weight) weight-limit (list output-buckets first-width hidden))
+        (limit! (get 'l2_weight) weight-limit)
+        (limit! (get 'out_weight) weight-limit)))))

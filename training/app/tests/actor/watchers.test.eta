@@ -1,0 +1,73 @@
+;;; tests/actor/watchers.test.eta -- The watchers see runs, data and the machine.
+
+(module tiki.watchers.tests
+  (import std.test std.core std.collections std.actor std.fs std.io std.regex std.time common.core.text domain.places domain.runlog domain.script data.files actor.shell actor.jobs actor.watchers)
+  (begin
+
+    (define dir (fs:path-normalize (fs:path-join (current-directory) ".eta" "fake-runs")))
+    (defun path (name) (under dir name))
+    (defun remove! (p) (when (file-exists? p) (fs:delete-file p)))
+
+    ;; Messages from the watcher until one satisfies `fits?`, or #f after 30 s.
+    (defun wait-for (fits?)
+      (let ((end (+ (time:monotonic-ms) 30000)))
+        (let loop () (let ((m (receive-after 500))) (cond ((and m (fits? m)) m) ((> (time:monotonic-ms) end) #f) (else (loop)))))))
+    (define began "2026-12-26 10:00:00 start (streaming): {'epochs': 3, 'batch_size': 10}\n2026-12-26 10:00:01 epoch 1: started, lr 0.001\n")
+
+    (define test-watch
+      (make-test "runs are read when they appear, change and go"
+        (lambda ()
+          (make-folders! (path "nets/one"))
+          (make-folders! (path "nets/not-a-run"))
+          (write-text! (path "nets/one/train.log") began)
+          (write-text! (path "nets/one/tiki-1.pt") "12345")
+          (write-text! (path "nets/one/tiki-1.nnue") "123")
+          (let* ((nets (job-path (path "nets"))) (w (start-files! (self) nets "")) (first (wait-for (lambda (m) (eq? 'run (car m))))))
+            (assert-equal "one" (of (cadr first) 'name))
+            (assert-equal (under nets "one") (of (cadr first) 'path))
+            (assert-equal '((1 5 3)) (of (cadr first) 'files-of))
+            (assert-equal 3 (run-total-epochs (cadr first)))
+            (assert-true (wait-for (lambda (m) (eq? 'runs-read (car m)))))
+            (write-text! (path "nets/one/train.log") (string-append began "2026-12-26 10:09:00 epoch 1: train 0.002, validation 0.003, lr 0.001, 100s -> x\n"))
+            (assert-equal 1 (run-last-epoch (cadr (wait-for (lambda (m) (eq? 'run (car m)))))))
+            (send w (list 'measure (job-path (path "nets/one"))))
+            (assert-equal '(0 . 0) (caddr (wait-for (lambda (m) (eq? 'measured (car m))))))
+            (send w (list 'measure (job-path (path "nets/one/tiki-1.pt"))))
+            (assert-equal '(5 . 1) (caddr (wait-for (lambda (m) (eq? 'measured (car m))))))
+            (send w '(measure "/no/where"))
+            (assert-equal 'missing (caddr (wait-for (lambda (m) (eq? 'measured (car m))))))
+            (for-each (lambda (n) (remove! (path (string-append "nets/one/" n)))) '("train.log" "tiki-1.pt" "tiki-1.nnue"))
+            (assert-equal (list 'run-gone (under nets "one")) (begin (linux-run (list "rmdir" (job-path (path "nets/one"))) 10000) (wait-for (lambda (m) (eq? 'run-gone (car m))))))
+            (send w '(quit))))))
+
+    (define test-processes
+      (make-test "the trainer's processes are told from others"
+        (lambda ()
+          (assert-equal '((5 . "/n/x") (6 . "/n/y") (9 . #f) (10 . "/n/z") (11 . "/n/w"))
+            (training-processes
+              (list (cons 'processes
+                '((5 . "python3 train_streaming.py --data /a /b --out /n/x --epochs 3") (6 . "/usr/bin/python3.10 -u /t/train.py --out=/n/y/") (7 . "bash /s/jobs/train-1.sh") (8 . "vim train.py --out /z") (9 . "python3 train.py --data x")
+                  (10 . "/init /mnt/c/eta/bin/etai.exe /mnt/c/eta/bin/etai.exe C:/tiki/app/src/tiki_trainer.eta -- --data /a --out /n/z") (11 . "/usr/bin/etai /t/src/tiki_trainer.eta -- --out /n/w") (12 . "etai other.eta --out /n/v"))))))
+          (assert-equal '() (training-processes #f)))))
+
+    (define test-machine
+      (make-test "the machine is looked at"
+        (lambda ()
+          (let* ((w (start-machine! (self) "/tmp")) (m (wait-for (lambda (m) (eq? 'machine (car m))))))
+            (send w '(quit))
+            (assert-true (of (cadr m) 'answered))
+            (assert-true (and (of (cadr m) 'up) (pair? (of (cadr m) 'disk)) (> (car (of (cadr m) 'disk)) 0)))))))
+
+    (define test-state
+      (make-test "what is saved is read back"
+        (lambda ()
+          (save-state! dir (hash-map "a" (->json '(("x" . "1") ("y" . #f))) "b" (->json '()) "c" 5))
+          (let ((h (load-state dir)))
+            (assert-equal '(("x" "1") ("y" #f)) (json-> (hash-map-ref h "a")))
+            (assert-equal '(() 5) (list (json-> (hash-map-ref h "b")) (hash-map-ref h "c"))))
+          (write-text! (path "state.json") "not json")
+          (assert-equal '() (hash-map-keys (load-state dir))))))
+
+    (make-folders! dir)
+    (define suite (make-group "watchers" (list test-watch test-processes test-machine test-state)))
+    (print-tap (run suite))))

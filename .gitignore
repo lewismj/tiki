@@ -73,12 +73,11 @@ build-linux-embed/
 build-win-embed/
 build-windows/
 matches/
-tools/
 dist/
 
-# Match tools (fastchess, opening books) and results, see scripts/match.sh.
-/tools/
+# Match results
 /matches/
+/tools/
 
 # Candidate models for testing
 nnue_candidates/
@@ -87,3 +86,6 @@ nnue_candidates/
 tiki-dev
 tiki-tune
 training/binpack
+# Internal notes (not published)
+internal_docs/
+tools/books/uho/UHO_Lichess_4852_v1.epd

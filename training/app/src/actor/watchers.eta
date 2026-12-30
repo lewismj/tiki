@@ -1,0 +1,150 @@
+;;; actor/watchers.eta -- Two actors that look, so that the page never waits.
+;;;
+;;; The files actor reads the runs' train.logs, the jobs' logs and the sizes of
+;;; data, and the machine actor asks about the GPU, the disk and the processes.
+;;; Both send the page what has changed:
+;;;   (run RUN)              a run, new or changed: read-runlog's alist, with
+;;;                          name, path, size (of its log) and files-of:
+;;;                          (epoch checkpoint-bytes network-bytes) ...
+;;;   (run-gone PATH)  (runs-read)     the last after the folder's first reading
+;;;   (log ID LINES PROGRESS)          a job's last lines, and new-progress's list
+;;;   (measured PATH WHAT)             (bytes . files), or missing
+;;;   (listed PATH NAMES)              or #f
+;;;   (machine ALIST)        gpus, a list of (name use memory-used memory-of heat watts), disk
+;;;                          and memory (free . of), up (WSL runs), processes:
+;;;                          (pid . arguments) ...
+
+(module actor.watchers
+  (import std.core std.collections std.actor std.fs std.regex std.time common.core.text domain.places domain.runlog domain.script data.files actor.shell actor.tracer)
+  (export start-files! start-machine! process-out training-processes)
+  (begin
+
+    ;; An actor with a name to show on the Compute page.
+    (defun named (name thunk) (let ((pid (spawn thunk))) (tracer-name! pid name) pid))
+
+    ;; --- files ---------------------------------------------------------
+
+    ;; Takes (nets PATH), (follow ID LOG), (unfollow ID), (measure PATH),
+    ;; (list PATH), (look) and (quit).
+    (defun start-files! (owner nets distro) (named "Files" (lambda () (files-loop owner distro nets (hash-map) '() 0 #f))))
+
+    (define runs-ms 3000)
+
+    ;; `seen` has what was last sent: (size . changed) by a log's path; `jobs`
+    ;; is a list of (id log size).
+    (defun files-loop (owner distro nets seen jobs next first-done)
+      (let ((m (receive-after 400)))
+        (if m
+          (case (car m)
+            ((quit) 'done)
+            ((nets) (files-loop owner distro (cadr m) (hash-map) jobs 0 #f))
+            ((look) (files-loop owner distro nets seen jobs 0 first-done))
+            ((follow) (files-loop owner distro nets seen (cons (list (cadr m) (caddr m) -1) jobs) next first-done))
+            ((unfollow) (files-loop owner distro nets seen (filter (lambda (j) (not (equal? (cadr m) (car j)))) jobs) next first-done))
+            ((measure) (send owner (list 'measured (cadr m) (measure (here-path (cadr m) (windows?) distro)))) (files-loop owner distro nets seen jobs next first-done))
+            ((list) (send owner (list 'listed (cadr m) (names-in (here-path (cadr m) (windows?) distro)))) (files-loop owner distro nets seen jobs next first-done))
+            (else (files-loop owner distro nets seen jobs next first-done)))
+          (let ((jobs (map (lambda (j) (read-job owner j)) jobs)))
+            (if (< (time:monotonic-ms) next)
+              (files-loop owner distro nets seen jobs next first-done)
+              (let ((seen (scan-runs owner distro nets seen)))
+                (unless first-done (send owner '(runs-read)))
+                (files-loop owner distro nets seen jobs (+ (time:monotonic-ms) runs-ms) #t)))))))
+
+    ;; Training data is .bin files, and .txt ones not converted yet.
+    (defun data-file? (name) (if (regex:search "\\.(bin|txt)$" name) #t #f))
+
+    (defun measure (path)
+      (let ((names (names-in path)))
+        (cond (names (let ((sizes (map (lambda (n) (or (size-of (under path n)) 0)) (filter data-file? names)))) (cons (foldl + 0 sizes) (length sizes))))
+          ((size-of path) (cons (size-of path) 1))
+          (else 'missing))))
+
+    (defun scan-runs (owner distro nets seen)
+      (let* ((folder (here-path nets (windows?) distro)) (names (or (names-in folder) '()))
+             (now (foldl
+          (lambda (now name)
+            (let* ((path (under nets name)) (here (under folder name)) (log (under here "train.log")) (size (size-of log)))
+              (if (not size)
+                now
+                (let ((sign (list size (catch (fs:file-modification-time log)) (length (or (names-in here) '())))))
+                  (unless (equal? sign (hash-map-ref seen path #f))
+                    (let ((r (catch (cons 'ok (append (list (cons 'name name) (cons 'path path) (cons 'size size) (cons 'files-of (networks here))) (read-runlog (read-lines log)))))))
+                      (when (and (pair? r) (eq? 'ok (car r))) (send owner (list 'run (cdr r))))))
+                  (hash-map-assoc now path sign)))))
+          (hash-map) names)))
+        ;; Gone with its folder, or with its log.
+        (for-each (lambda (path) (unless (hash-map-ref now path #f) (send owner (list 'run-gone path)))) (hash-map-keys seen))
+        now))
+
+    ;; (epoch checkpoint-bytes network-bytes) for each epoch saved, oldest first.
+    (defun networks (here)
+      (let ((h (foldl
+                 (lambda (h name)
+                   (let ((m (regex:search "^tiki-(\\d+)\\.(pt|nnue)$" name)))
+                     (if m
+                       (let* ((n (string->number (regex-match-group m 1))) (was (hash-map-ref h n '(#f #f))) (size (size-of (under here name))))
+                         (hash-map-assoc h n (if (string=? "pt" (regex-match-group m 2)) (list size (cadr was)) (list (car was) size))))
+                       h)))
+                 (hash-map) (or (names-in here) '()))))
+        (sort (lambda (a b) (< (car a) (car b))) (map (lambda (n) (cons n (hash-map-ref h n))) (hash-map-keys h)))))
+
+    ;; A log is read again as a whole when it has grown; a very long one by its
+    ;; own lines and its end.
+    (define long-log 2000000)
+    (define shown-lines 300)
+
+    (defun read-job (owner j)
+      (let ((size (size-of (cadr j))))
+        (if (or (not size) (= size (caddr j)))
+          j
+          (let* ((lines (if (> size long-log) (ends-of (cadr j)) (let ((r (catch (cons 'ok (read-lines (cadr j)))))) (if (and (pair? r) (eq? 'ok (car r))) (cdr r) '()))))
+                 (p (foldl follow-job (new-progress) lines)))
+            (send owner (list 'log (car j) (drop (max 0 (- (length lines) shown-lines)) lines) p))
+            (list (car j) (cadr j) size)))))
+
+    (defun ends-of (log)
+      (vector->list (regex:split "\\n" (or (linux-run (list "bash" "-c" "grep -aF '[tiki-training]' \"$0\"; echo ...; tail -c 60000 \"$0\"" (job-path log)) 15000) ""))))
+
+    ;; --- the machine ---------------------------------------------------
+
+    ;; Takes (nets PATH), (look) and (quit).
+    (defun start-machine! (owner nets) (named "Machine" (lambda () (machine-loop owner nets 0))))
+
+    (define machine-ms 4000)
+
+    (defun machine-loop (owner nets next)
+      (let ((m (receive-after (max 0 (exact (- next (time:monotonic-ms)))))))
+        (cond ((not m)
+               (send owner (list 'machine (look-around nets)))
+               (machine-loop owner nets (+ (time:monotonic-ms) machine-ms)))
+          ((eq? 'quit (car m)) 'done)
+          ((eq? 'nets (car m)) (machine-loop owner (cadr m) 0))
+          (else (machine-loop owner nets 0)))))
+
+    (defun look-around (nets)
+      (let* ((up (linux-up?))
+             (text (and up (linux-run (list "bash" "-c"
+                     "ps -ww -eo pid=,args= | grep -E 'etai[^ ]* .*tiki_trainer[.]eta|python[^ ]* .*train(_streaming)?[.]py|/jobs/[^ ]+[.]sh'; echo '=disk'; df -B1 --output=avail,size \"$0\" 2>/dev/null | tail -1; echo '=memory'; free -b | awk 'NR==2 {print $7, $2}'" nets) 10000)))
+             (lines (if text (map trim (vector->list (regex:split "\\n" text))) '())))
+        (list (cons 'gpus (or (gpus) '())) (cons 'up up) (cons 'answered (if (or text (not up)) #t #f))
+          (cons 'processes (filter (lambda (x) x) (map process-line lines)))
+          (cons 'disk (two-numbers (after "=disk" lines))) (cons 'memory (two-numbers (after "=memory" lines))))))
+
+    (defun after (mark lines) (let ((rest (member mark lines))) (if (and rest (pair? (cdr rest))) (cadr rest) "")))
+    (defun two-numbers (line) (let ((m (regex:search "^(\\d+)\\s+(\\d+)$" line))) (and m (cons (string->number (regex-match-group m 1)) (string->number (regex-match-group m 2))))))
+    (defun process-line (line) (let ((m (regex:search "^(\\d+)\\s+(\\S.*[.](?:py|sh|eta).*)$" line))) (and m (cons (string->number (regex-match-group m 1)) (regex-match-group m 2)))))
+
+    (defun gpus ()
+      (let ((text (windows-run '("nvidia-smi" "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw" "--format=csv,noheader,nounits") 8000)))
+        (and text
+          (filter (lambda (g) (= 6 (length g)))
+            (map (lambda (line) (let ((parts (map trim (vector->list (regex:split "," line))))) (cons (car parts) (map number-of (cdr parts)))))
+              (vector->list (regex:split "\\n" (trim text))))))))
+
+    ;; The trainer's processes, ours and train_streaming.py's: (pid . folder it
+    ;; writes to, or #f). The bash that a job runs in is not one.
+    (defun training-processes (machine)
+      (map (lambda (p) (cons (car p) (process-out (cdr p))))
+        (filter (lambda (p) (regex:search "^(?:/init )?(?:\\S*etai\\S* )+\\S*tiki_trainer[.]eta |^\\S*python\\S* (?:-\\S+ )*\\S*train(?:_streaming)?[.]py" (cdr p))) (or (and machine (of machine 'processes)) '()))))
+    (defun process-out (args) (let ((m (regex:search " --out[ =](\\S+)" args))) (and m (regex:replace "/+$" (regex-match-group m 1) ""))))))

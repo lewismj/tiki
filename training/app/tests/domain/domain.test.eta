@@ -1,0 +1,251 @@
+;;; tests/domain/domain.test.eta -- Reading the trainer's log, the form's
+;;; command and checks, and the other jobs' steps.
+
+(module tiki.domain.tests
+  (import std.test std.core std.collections std.regex common.core.text domain.places domain.months domain.literal domain.runlog domain.options domain.script domain.stages)
+  (begin
+
+    (defun fails? (thunk text)
+      (let ((r (catch (cons 'ok (thunk))))) (and (not (and (pair? r) (eq? 'ok (car r)))) (if (regex:search text (error-text r)) #t #f))))
+
+    (define test-text
+      (make-test "numbers, times and paths are written and read"
+        (lambda ()
+          (assert-equal '("20,340,607,490" "999" "1,000") (map grouped '(20340607490 999 1000)))
+          (assert-equal '("170M" "20.3B" "1.5M" "16.4k" "9999") (map count-text '(170000000 20340607490 1500000 16384 9999)))
+          (assert-equal '(170000000 150000000 170000000 16384 1500000 #f #f #f) (map parse-count '("170M" "1.5e8" "170,000,000" " 16384 " "1.5M" "" "1.5" "x")))
+          (assert-equal '("0" "0.001" "0.000126" "1e-5" "3.99e-5" "0.0001") (map small-number '(0 0.001 0.000125808 1e-05 3.98522e-05 0.0001)))
+          (assert-equal '("45 s" "19 min" "2 h 14 min" "4 d 15 h") (map duration-text '(45 1146 8040 400000)))
+          (assert-equal '(#f #f 0.5 -2) (map number-of '("nan" "" "0.5" " -2")))
+          (assert-equal '("c" "b" "x.pt") (map base-name '("/a/b/c" "F:\\a\\b\\" "x.pt")))
+          (assert-equal '("/a/b" "F:\\a" "/") (map parent-of '("/a/b/c/" "F:\\a\\b" "/a")))
+          (assert-equal '("--device" "a b" "x=y z") (split-words "--device 'a b'  x=\"y z\""))
+          (assert-equal '() (split-words "  "))
+          (assert-true (fails? (lambda () (split-words "a 'b")) "quote"))
+          (assert-equal '("/mnt/f/tiki/nets" "/mnt/c" "/home/x/y" "/mnt/f/x" "/") (map job-path '("F:\\tiki\\nets" "C:\\" "\\\\wsl.localhost\\Ubuntu\\home\\x\\y" "/mnt/f/x" "\\\\wsl$\\Ubuntu")))
+          (assert-equal '("F:/tiki/nets" "F:/" "//wsl.localhost/Ubuntu/home/x") (map (lambda (p) (here-path p #t "Ubuntu")) '("/mnt/f/tiki/nets" "/mnt/f" "/home/x")))
+          (assert-equal "/mnt/f/x" (here-path "/mnt/f/x" #f "")))))
+
+    (define test-months
+      (make-test "months are listed from ranges, each once"
+        (lambda ()
+          (assert-equal '("2025-11" "2025-12" "2026-01" "2026-02" "2026-06") (expand-months "2025-11:2026-02, 2026-06 2026-01"))
+          (assert-equal '() (expand-months "  "))
+          (assert-true (fails? (lambda () (expand-months "2026-13")) "not YYYY-MM"))
+          (assert-true (fails? (lambda () (expand-months "2026-05:2026-04")) "ends before")))))
+
+    (define options-line
+      "{'data': ['/mnt/f/it\\'s', \"/mnt/f/b, c\"], 'share': [['/mnt/f/core.bin', '0.25']], 'out': '/n/one', 'epochs': 3, 'epoch_positions': 170000000, 'batch_size': 10, 'hidden': 768, 'factoriser': True, 'threats': False, 'buffer': 8000000, 'lr': 0.0001, 'lr_schedule': 'cosine', 'lr_drop': 10, 'lr_min': 1e-06, 'wdl': 0.0, 'loss_power': 2.0, 'validation': 0.005, 'validation_max': 1000000, 'workers': 4, 'reference_compare': '/n/old/tiki-9.nnue', 'resume': None, 'init': '/n/old/tiki-9.pt', 'seed': 1}")
+
+    (define test-literal
+      (make-test "Python literals are read"
+        (lambda ()
+          (let ((d (read-literal options-line)))
+            (assert-equal '("/mnt/f/it's" "/mnt/f/b, c") (assoc-ref "data" d))
+            (assert-equal '(("/mnt/f/core.bin" "0.25")) (assoc-ref "share" d))
+            (assert-equal '(#t #f #f 3) (map (lambda (k) (assoc-ref k d)) '("factoriser" "threats" "resume" "epochs")))
+            (assert-approx-equal 1e-06 (assoc-ref "lr_min" d) 1e-12))
+          (assert-equal '((1 (2) ())) (list (read-literal "[1, (2,), {}]")))
+          (assert-true (fails? (lambda () (read-literal "[1, 2")) "cut short"))
+          (assert-true (fails? (lambda () (read-literal "[1] x")) "after")))))
+
+    (defun at (time text) (string-append "2026-12-26 " time " " text))
+    (define check-lines
+      (list "  reference, 6,000 positions, by |score|:      0-50    50-150   150-300  300-1000"
+        "  all net            scale      2.01      0.99      0.59      0.80   sign 0.964"
+        "                     rank      0.510     0.727       nan     0.904   |net|/|compare| 1.02"
+        "                     calib      0.32      0.96      1.31      1.10"
+        "  lichess net        scale      1.89      0.93      0.57      0.78   sign 0.951"
+        "                     rank      0.410     0.672     0.786     0.901   |net|/|compare| 1.00"
+        "                     calib      0.31      0.78      1.57      1.10"))
+
+    (define log-lines
+      (append
+        (list (at "00:08:26" (string-append "start (streaming): " options-line))
+          (at "00:08:30" "72 file(s): 20,340,607,490 training positions, 102,238,415 validation (whole games)")
+          (at "00:08:33" "initialised from /n/old/tiki-9.pt (its epoch 9)")
+          (at "00:08:33" "1,000 batches of 10 per epoch (0.01 passes), validating 5,000,000 positions")
+          (at "00:08:35" "  reference: compare /n/old/tiki-9.nnue, 6,000 positions, by |score|:      0-50    50-150   150-300  300-1000")
+          (at "00:08:35" "  all compare        scale      1.87      0.96      0.60      0.82   sign 0.969")
+          (at "00:08:35" "                     rank      0.501     0.744     0.779     0.909")
+          (at "00:08:35" "                     calib      0.42      0.98      1.29      1.11")
+          (at "00:08:35" "epoch 1: started, lr 0.0001")
+          (at "00:10:00" "epoch 1 train: batch 500/1000, loss 0.002186, 135,777 positions/s")
+          (at "00:12:00" "epoch 1: train 0.002519, validation 0.003343, lr 0.0001, 200s -> /n/one/tiki-1.nnue"))
+        (map (lambda (l) (at "00:12:01" l)) check-lines)
+        (list (at "00:12:01" "epoch 2: started, lr 5.05e-05")
+          (at "00:13:00" "epoch 2 train: batch 250/1000, loss 0.002100, 130,000 positions/s"))))
+
+    (define test-runlog
+      (make-test "a train.log gives its options, losses, progress and check"
+        (lambda ()
+          (let ((run (read-runlog log-lines)))
+            (assert-equal "2026-12-26 00:08:26" (of run 'started))
+            (assert-equal "2026-12-26 00:13:00" (of run 'changed))
+            (assert-equal 768 (config-of run "hidden"))
+            (assert-equal '(72 20340607490 1000) (map (lambda (k) (of run k)) '(files training batches)))
+            (assert-equal '(init "/n/old/tiki-9.pt") (of run 'origin))
+            (assert-equal '((1 0.002519 0.003343 #f 0.0001 200)) (of run 'epochs))
+            (assert-equal '(250 1000 0.0021 130000) (of run 'batch))
+            (assert-equal '((1.25 0.0021) (0.5 0.002186)) (of run 'losses))
+            (assert-equal 3 (run-total-epochs run))
+            (assert-approx-equal (/ 1.25 3) (run-fraction run) 1e-9)
+            (assert-equal 10000 (run-positions-per-epoch run))
+            (assert-equal '(150.0 . 350.0) (run-seconds-left run))
+            (assert-false (of run 'finished))
+            (let ((sets (cdr (car (of run 'checks)))))
+              (assert-equal '("all" "lichess") (map car sets))
+              (assert-equal '(0.51 0.727 #f 0.904) (run-metric sets "all" 'rank))
+              (assert-equal '(0.31 0.78 1.57 1.1) (run-metric sets "lichess" 'calib))
+              (assert-equal '(0.964 1.02) (drop 4 (car sets))))
+            (assert-equal '(0.501 0.744 0.779 0.909) (run-metric (of run 'compare) "all" 'rank))))))
+
+    (define test-again
+      (make-test "resuming and starting again replace what they train again"
+        (lambda ()
+          (let* ((result (lambda (n v) (at "01:00:00" (string-append "epoch " (number->string n) ": train 0.002, validation " v ", lr 0.001, 100s -> x"))))
+                 (start (lambda (n) (at "00:59:00" (string-append "epoch " (number->string n) ": started, lr 0.001"))))
+                 (began (at "00:58:00" "start (streaming): {'epochs': 9}"))
+                 (three (list began (start 1) (result 1 "0.005") (start 2) (result 2 "0.004") (start 3) (result 3 "0.003")))
+                 (losses (lambda (lines) (map caddr (run-epochs (read-runlog lines))))))
+            (assert-equal '(0.005 0.004 0.003) (losses three))
+            (let ((run (read-runlog (append three (list began (at "02:00:00" "resumed from /n/one/tiki-1.pt at epoch 2") (start 2) (result 2 "0.0045"))))))
+              (assert-equal '(0.005 0.0045) (map caddr (run-epochs run)))
+              (assert-equal '(resume "/n/one/tiki-1.pt" 2) (of run 'origin)))
+            (assert-equal '(0.009) (losses (append three (list began (start 1) (result 1 "0.009")))))
+            (assert-equal '(0.005 0.004 0.003) (losses (append three (list (at "02:00:00" "start (streaming): {'epochs': 1}")))) "a start that failed changes nothing")
+            (assert-equal 9 (run-total-epochs (read-runlog (append three (list (at "02:00:00" "start (streaming): {'epochs': 1}"))))))
+            (assert-equal 3 (car (run-best (read-runlog three))))
+            (assert-equal #t (of (read-runlog (append three (list (at "02:00:00" "finished")))) 'finished))
+            (assert-equal '() (losses '()))
+            (assert-equal '() (losses '("rubbish" "" "2026-12-26")))))))
+
+    (define test-lr
+      (make-test "the learning rate is the trainer's own"
+        (lambda ()
+          ;; From the log of a 10-epoch run: lr 0.001 to 1e-05.
+          (assert-approx-equal 0.001 (lr-at "cosine" 0.001 1e-05 10 10 1) 1e-9)
+          (assert-approx-equal 0.000970148 (lr-at "cosine" 0.001 1e-05 10 10 2) 1e-8)
+          (assert-approx-equal 0.000125808 (lr-at "cosine" 0.001 1e-05 10 10 8) 1e-8)
+          (assert-approx-equal 1e-05 (lr-at "cosine" 0.001 1e-05 10 10 10) 1e-9)
+          (assert-approx-equal 0.0001 (lr-at "step" 0.001 0 10 40 11) 1e-9))))
+
+    (defun fill (form . fields) (let loop ((h form) (f fields)) (if (null? f) h (loop (hash-map-assoc h (car f) (cadr f)) (cdr (cdr f))))))
+    (define good (fill (new-form) 'name "two" 'data '("/d/a")))
+    (define seen (hash-map "/d/a" '(6800000 . 3) "/d/empty" '(0 . 0) "/d/gone" 'missing "/n/one/tiki-1.pt" '(5 . 1)))
+    (define old-run
+      (append (list (cons 'name "one") (cons 'path "/n/one") (cons 'files-of '((1 400 50) (2 400 50)))) (read-runlog log-lines)))
+    (defun problems (form) (form-problems form "/n" (list old-run) seen))
+    (defun complains? (form text) (if (any? (lambda (p) (regex:search text p)) (problems form)) #t #f))
+
+    (define test-form
+      (make-test "the form makes the trainer's command, and a run's options fill the form"
+        (lambda ()
+          (let ((words (form-argv (fill good 'shares '(("/s.bin" . "0.25")) 'threats #t 'start "init" 'checkpoint "/n/one/tiki-1.pt" 'extra "--device 'cuda:0'") "/n")))
+            (assert-equal '("--data" "/d/a" "--share" "/s.bin" "0.25" "--out" "/n/two" "--epochs" "80" "--epoch-positions" "100000000") (take 11 words))
+            (assert-equal '("--init" "/n/one/tiki-1.pt" "--device" "cuda:0") (drop (- (length words) 4) words))
+            (assert-true (and (member "--threats" words) (member "--factoriser" words) (member "--lr-min" words)))
+            (assert-false (member "--lr-drop" words))
+            (assert-false (member "--reference" words) "left to the trainer"))
+          (let ((form (config->form (new-form) (of old-run 'config))))
+            (assert-equal '("170M" "8M" "0.0001" "1e-6" "0" "2" "1M") (map (lambda (k) (hash-map-ref form k)) '(epoch-positions buffer lr lr-min wdl loss-power validation-max)))
+            (assert-equal '(("/mnt/f/core.bin" . "0.25")) (hash-map-ref form 'shares))
+            (assert-equal '("" #t #f "/n/old/tiki-9.nnue") (map (lambda (k) (hash-map-ref form k)) '(name factoriser threats reference-compare)))
+            (assert-false (hash-map-ref (config->form (fill (new-form) 'threats #t) '(("epochs" . 5))) 'threats) "an option the run did not have was off")))))
+
+    (define test-problems
+      (make-test "what is wrong with the form is said before it starts"
+        (lambda ()
+          (assert-equal '() (problems good))
+          (assert-true (complains? (fill good 'name "") "name"))
+          (assert-true (complains? (fill good 'name "a/b") "letters"))
+          (assert-true (complains? (fill good 'name "one") "checkpoints already, up to epoch 2"))
+          (assert-true (complains? (fill good 'data '()) "Add some"))
+          (assert-true (complains? (fill good 'data '("/d/gone")) "There is no /d/gone"))
+          (assert-true (complains? (fill good 'data '("/d/empty")) "No .bin"))
+          (assert-true (complains? (fill good 'epochs "0") "Epochs: at least 1"))
+          (assert-true (complains? (fill good 'epochs "x") "Epochs: type"))
+          (assert-true (complains? (fill good 'wdl "1.5") "at most 1"))
+          (assert-true (complains? (fill good 'lr-min "0.1") "Last learning rate"))
+          (assert-true (complains? (fill good 'lr-schedule "step" 'lr-drop "0") "drops"))
+          (assert-true (complains? (fill good 'shares '(("/s" . "0.6") ("/t" . "0.5"))) "leave room"))
+          (assert-true (complains? (fill good 'shares '(("/s" . "2"))) "between 0 and 1"))
+          (assert-true (complains? (fill good 'extra "'") "quote"))
+          (assert-true (complains? (fill good 'start "init") "Choose the checkpoint")))))
+
+    (define test-checkpoints
+      (make-test "a checkpoint must fit the network, and a resumed run its own schedule"
+        (lambda ()
+          (let ((tune (fill good 'start "init" 'checkpoint "/n/one/tiki-1.pt" 'lr "0.0001")) (resume (fill good 'name "one" 'start "resume" 'checkpoint "/n/one/tiki-1.pt" 'epochs "3")))
+            (assert-equal '() (problems tune))
+            (assert-equal '() (problems (fill tune 'threats #t)) "threats may be added by fine-tuning")
+            (assert-true (complains? (fill tune 'hidden "512") "768 wide"))
+            (assert-true (complains? (fill tune 'factoriser #f) "with the factoriser"))
+            (assert-equal '() (problems resume))
+            (assert-true (complains? (fill resume 'threats #t) "not by resuming"))
+            (assert-true (complains? (fill resume 'lr-schedule "step") "schedule is cosine"))
+            (assert-true (complains? (fill resume 'epochs "1") "epoch 1 already"))
+            (let ((warns (lambda (f text) (if (any? (lambda (w) (regex:search text w)) (form-warnings f "/n" (list old-run))) #t #f))))
+              (assert-true (warns resume "up to epoch 2, will be written over"))
+              (assert-false (warns resume "rises again"))
+              (assert-true (warns (fill resume 'epochs "20") "rises again"))
+              (assert-true (warns (fill tune 'lr "0.001") "full learning rate"))
+              (assert-false (warns tune "full learning rate")))))))
+
+    (define test-plan
+      (make-test "a run's length, data and disk are worked out beforehand"
+        (lambda ()
+          (let ((plan (form-plan (fill good 'epochs "10" 'epoch-positions "1M" 'validation "0") "/n" (list old-run) seen)))
+            (assert-equal '(10 10000000.0 900 4500 "one") (list (of plan 'epochs) (of plan 'positions) (exact (round (* 9 (of plan 'passes)))) (of plan 'disk) (of plan 'speed-of)))
+            ;; 10M positions at 10,000 in 200 s.
+            (assert-approx-equal 200000.0 (of plan 'seconds) 1e-6))
+          (assert-equal 2 (of (form-plan (fill good 'start "resume" 'checkpoint "/n/one/tiki-1.pt" 'epochs "3") "/n" (list old-run) seen) 'epochs))
+          (assert-false (of (form-plan (fill good 'data '("/unknown")) "/n" '() seen) 'passes)))))
+
+    (define settings (new-settings))
+    (defun commands (name set there) (map step-command (stage-steps (find-stage name) set (lambda (p) (member p there)))))
+    (define built '("lichess_convert/lichess_convert" "syzygy_relabel/syzygy_relabel"))
+
+    (define test-stages
+      (make-test "the stages make the training folder's commands"
+        (lambda ()
+          (let ((nov (fill settings 'months "2026-11")))
+            (assert-equal
+              '("mkdir -p /mnt/f/lichess2/data-2000-s100-tb-s335-mapped"
+                "python3 -u label_map.py apply /mnt/f/lichess2/data-2000-s100-tb-s335/lichess-2026-11.bin /mnt/f/lichess2/data-2000-s100-tb-s335-mapped/lichess-2026-11.bin --map /mnt/f/lichess2/label-map/lichess-map-2026-02-to-2026-10.json")
+              (commands "map" nov built))
+            (assert-equal "make -C lichess_convert" (car (commands "convert" nov '())))
+            ;; Everything is to be done: no dump, no converted file.
+            (assert-equal 9 (length (commands "prepare" nov built)))
+            (assert-equal 8 (length (commands "prepare" nov (cons "/mnt/f/lichess2/lichess_db_standard_rated_2026-11.pgn.zst" built))))
+            (assert-true (fails? (lambda () (commands "prepare" nov (cons "/mnt/f/lichess2/data-2000-s100-tb-s335-mapped/lichess-2026-11.bin" built))) "Nothing to do"))
+            (assert-true (fails? (lambda () (commands "prepare" settings built)) "Months: needed"))
+            (assert-true (fails? (lambda () (commands "relabel" (fill nov 'relabelled-dir "/mnt/f/lichess2/data-2000-s100") built)) "same folder"))
+            (assert-equal '("python3 -u rescale.py --fit-only /mnt/f/lichess2/data-2000-s100-tb") (commands "rescale" (fill settings 'fit-only #t) built))
+            (assert-equal '("OUT=/mnt/f/fishtest-data bash fishtest_convert.sh 25 12" "OUT=/mnt/f/fishtest-data bash fishtest_convert.sh 26 01 02")
+              (commands "fishtest" (fill settings 'months "2025-12:2026-02") '())))
+          (let ((pair (fill settings 'checkpoints "/n/tiki-1.pt\n/n/tiki 2.pt\n" 'average-out "/n/a.nnue" 'weights "1 3")))
+            (assert-equal '("python3 -u nnue_average.py /n/tiki-1.pt '/n/tiki 2.pt' -o /n/a.nnue --weights 1 3") (commands "average" pair '()))
+            (assert-true (fails? (lambda () (commands "average" (fill pair 'weights "1") '())) "one for each"))
+            (assert-true (fails? (lambda () (commands "average" pair '("/n/a.nnue"))) "exists already")))
+          (assert-equal '("2026-10") (month-files (cadr month-folders) '("lichess-2026-10.bin" "lichess-2026-11.bin.part" "x")))
+          ;; Every setting a stage names is there.
+          (for-each (lambda (page) (for-each (lambda (st) (for-each (lambda (k) (assert-true (field-of k))) (stage-keys st))) (stages-of page))) '("data" "networks")))))
+
+    (define test-script
+      (make-test "a job's own lines say how far it is"
+        (lambda ()
+          (let ((text (job-script (list (make-step '("echo" "it's")) (make-step '("true") '("/x y"))) "/t" "/l.log")))
+            (assert-true (regex:search "echo 'it'\"'\"'s' \\|\\| code" text))
+            (assert-true (regex:search "\\[ -e '/x y' \\]" text)))
+          (let* ((after (lambda (lines) (foldl follow-job (new-progress) lines)))
+                 (p (after '("[tiki-training] pid 77" "[tiki-training] step 1/2: a" "x" "[tiki-training] step 2/2: b c" "at 50.0% now"))))
+            (assert-equal 77 (car p))
+            (assert-equal "b c" (list-ref p 3))
+            (assert-approx-equal 0.75 (progress-fraction p) 1e-9)
+            (assert-equal 130 (list-ref (follow-job p "[tiki-training] exit 130") 5))
+            (assert-equal 1.0 (progress-fraction (follow-job p "[tiki-training] exit 0")))))))
+
+    (define suite
+      (make-group "domain" (list test-text test-months test-literal test-runlog test-again test-lr test-form test-problems test-checkpoints test-plan test-stages test-script)))
+    (print-tap (run suite))))

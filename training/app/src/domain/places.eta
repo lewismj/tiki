@@ -1,0 +1,31 @@
+;;; domain/places.eta -- The jobs run in Linux: on Windows, in WSL. A path is
+;;; kept as the jobs name it (/mnt/f/tiki), and turned into this machine's own
+;;; (F:/tiki) to be opened here.
+
+(module domain.places
+  (import std.core std.regex)
+  (export job-path here-path)
+  (begin
+
+    ;; F:\tiki\nets -> /mnt/f/tiki/nets; \\wsl.localhost\Ubuntu\home -> /home.
+    ;; A path that is Linux's already stays as it is.
+    (defun job-path (path)
+      (let ((drive (regex:search "^([A-Za-z]):[/\\\\]*(.*)$" path)) (wsl (regex:search "^[/\\\\]{2}wsl(?:\\.localhost|\\$)[/\\\\][^/\\\\]+(.*)$" path)))
+        (cond (drive (string-append "/mnt/" (letter (regex-match-group drive 1) 65 32) (slash (or (regex-match-group drive 2) ""))))
+          (wsl (let ((rest (or (regex-match-group wsl 1) ""))) (if (string=? rest "") "/" (forward rest))))
+          (else path))))
+
+    ;; A drive letter in the other case, if it is one of the 26 from `first`.
+    (defun letter (s first by)
+      (let ((k (char->integer (string-ref s 0)))) (if (and (>= k first) (< k (+ first 26))) (let ((out (open-output-string))) (write-char (integer->char (+ k by)) out) (get-output-string out)) s)))
+
+    (defun forward (s) (regex:replace "\\\\" s "/"))
+    (defun slash (s) (if (string=? s "") "" (string-append "/" (forward s))))
+
+    ;; /mnt/f/tiki -> F:/tiki, and /home/x -> //wsl.localhost/<distro>/home/x.
+    (defun here-path (path windows distro)
+      (let ((m (regex:search "^/mnt/([a-z])(/.*)?$" path)))
+        (cond ((not windows) path)
+          (m (string-append (letter (regex-match-group m 1) 97 -32) ":" (or (regex-match-group m 2) "/")))
+          ((regex:search "^/" path) (string-append "//wsl.localhost/" distro path))
+          (else path))))))

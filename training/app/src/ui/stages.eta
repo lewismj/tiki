@@ -1,0 +1,58 @@
+;;; ui/stages.eta -- The Data and Networks pages: the settings of one stage, a
+;;; button to run it, and what it writes. Data also has the months there are.
+
+(module ui.stages
+  (import std.core std.collections std.regex std.ui common.core.text domain.stages domain.script tiki.ui ui.session ui.parts ui.help)
+  (export data-view networks-page)
+  (begin
+
+    (defun field-view (s key)
+      (let* ((f (field-of key)) (label (cadr f)) (kind (caddr f)) (hint (list-ref f 4)) (v (set-ref s key)) (put! (lambda (v) (set-set! s key v))))
+        (case kind
+          ((flag) (ui:toggle label 'value v 'on-change put!))
+          ((folder) (path-row s label v 'folder '() #f put!))
+          ((file) (path-row s label v 'file '() #t put!))
+          ((files)
+           (list (ui:input label 'key (symbol->string key) 'value v 'multiline #t 'rows 4 'placeholder hint 'on-change put!)
+             (tiki:key "add" "Add files" ""
+               (lambda ()
+                 (let ((now (filter (lambda (l) (not (blank? l))) (lines-of v))))
+                   (pick! s label 'files (if (eq? key 'checkpoints) '(".pt") '(".bin")) (if (null? now) "" (last now)) (lambda (ps) (put! (join-with (append now ps) "\n")))))))))
+          (else (ui:input label 'key (symbol->string key) 'value v 'placeholder hint 'on-change put!)))))
+    (defun lines-of (text) (vector->list (regex:split "\\n" text)))
+
+    (defun stage-panel (s page info)
+      (let ((st (stage-of s page)))
+        (ui:panel 'title (stage-title st) 'info info
+          (ui:select "Job" (map (lambda (x) (cons (stage-name x) (stage-title x))) (stages-of page)) 'value (stage-name st) 'on-change (lambda (v) (choose-stage! s page v)))
+          (ui:text (stage-about st) 'muted #t)
+          (map (lambda (k) (field-view s k)) (stage-keys st))
+          (messages s)
+          (tiki:controls "Run it" (list (list "play" "Start" #f (lambda () (start-stage! s st)) "go")) 'flex 0))))
+
+    ;; The newest job of the page's stages.
+    (defun page-job (s page) (let ((hit (filter (lambda (j) (any? (lambda (st) (string=? (stage-name st) (of j 'stage))) (stages-of page))) (jobs-now s)))) (and (pair? hit) (car hit))))
+
+    (defun months-panel (s)
+      (let ((rows (month-table s)))
+        (ui:panel 'title "Lichess months" 'info (help-in "data" "months")
+          (if (null? rows)
+            (ui:text "No months in these folders yet." 'muted #t)
+            (tiki:list (cons '("Month" "left") (append (map (lambda (f) (list (cadr f) "left")) month-folders) '(("" "wide"))))
+              (map (lambda (r) (cons (car r) (append (map (lambda (there) (if there "\x2713;" "\xb7;")) (cdr r)) (list (if (last r) "Ready" ""))))) rows)
+              'on-select (lambda (i) (add-month! s (car (list-ref rows i)))) 'flex 0))
+          (ui:text "Press a month to add it to the job's months." 'muted #t))))
+    (defun add-month! (s month)
+      (let ((now (set-ref s 'months)))
+        (cond ((blank? now) (set-set! s 'months month)) ((member month (split-words now)) #f) (else (set-set! s 'months (string-append now " " month))))))
+
+    (defun data-view (s)
+      (tiki:tiles s "data"
+        (ui:tile 'key "months" 'w 4 'h 10 'min-w 3 'min-h 4 (months-panel s))
+        (ui:tile 'key "stage" 'w 4 'h 10 'min-w 3 'min-h 4 (stage-panel s "data" (help-in "data" "jobs")))
+        (ui:tile 'key "job" 'w 4 'h 10 'min-w 3 'min-h 4 (job-panel s (page-job s "data") "Last data job" (help-in "jobs" "job")))))
+
+    (defun networks-page (s)
+      (tiki:tiles s "networks"
+        (ui:tile 'key "stage" 'w 5 'h 10 'min-w 3 'min-h 4 (stage-panel s "networks" (help-in "networks" "jobs")))
+        (ui:tile 'key "job" 'w 7 'h 10 'min-w 3 'min-h 4 (job-panel s (page-job s "networks") "Last network job" (help-in "jobs" "job")))))))

@@ -1,0 +1,175 @@
+;;; trainer/features.eta -- A batch of positions as the network's inputs, made
+;;; on the training device. The same features as the engine's (nnue.h) and
+;;; tiki_nnue's data.py, features.py and threats.py: change all together.
+;;;
+;;; Squares are tiki's (a8 = 0 .. h1 = 63) and pieces P N B R Q K p n b r q k.
+
+(module trainer.features
+  (import std.core std.collections std.math std.torch trainer.records)
+  (export piece-inputs piece-squares king-buckets output-buckets threat-inputs make-tables batch-inputs position-inputs
+    in-pieces in-other-pieces in-bucket in-score in-result in-threats in-other-threats)
+  (begin
+
+    ;; The trainer must keep little but tensors: the collector goes through all
+    ;; else that is held several times in a batch.
+
+    (define king-buckets 32)
+    (define piece-squares 704)
+    (define piece-inputs 22528)
+    (define output-buckets 32)
+    (define threat-inputs 59808)
+
+    ;; --- the threat features' tables -----------------------------------
+
+    ;; Piece types: pawn 0, knight 1, bishop 2, rook 3, queen 4, king 5. An
+    ;; attacker's kind is its type * 2, plus 1 if it is the other side's.
+    (define kinds 10)
+    ;; What each type attacks that counts, in the order of its slots.
+    (define victims '((1 3) (0 1 2 3 4) (0 1 2 3) (0 1 2 3) (0 1 2 3 4)))
+    (define knight-steps '((-2 . -1) (-2 . 1) (-1 . -2) (-1 . 2) (1 . -2) (1 . 2) (2 . -1) (2 . 1)))
+    (define rook-steps '((-1 . 0) (1 . 0) (0 . -1) (0 . 1)))
+    (define bishop-steps '((-1 . -1) (-1 . 1) (1 . -1) (1 . 1)))
+
+    (defun ray (sq step reach)
+      (let loop ((r (+ (quotient sq 8) (car step))) (f (+ (modulo sq 8) (cdr step))) (n reach) (out '()))
+        (if (and (> n 0) (>= r 0) (< r 8) (>= f 0) (< f 8)) (loop (+ r (car step)) (+ f (cdr step)) (- n 1) (cons (+ (* 8 r) f) out)) (reverse out))))
+
+    ;; The rays of a piece, nearest square first; `up` is a pawn's direction.
+    (defun rays-of (type up sq)
+      (case type
+        ((0) (map (lambda (df) (ray sq (cons up df) 1)) '(-1 1)))
+        ((1) (map (lambda (st) (ray sq st 1)) knight-steps))
+        ((2) (map (lambda (st) (ray sq st 7)) bishop-steps))
+        ((3) (map (lambda (st) (ray sq st 7)) rook-steps))
+        ((4) (map (lambda (st) (ray sq st 7)) (append rook-steps bishop-steps)))
+        (else '())))
+
+    ;; What a kind attacks from an oriented square of an empty board, in
+    ;; order; pawns stand on ranks 2 to 7 only.
+    (defun attacks (kind sq)
+      (let ((type (quotient kind 2)))
+        (if (and (= type 0) (or (< sq 8) (> sq 55))) '() (sort < (apply append (rays-of type (if (= 0 (modulo kind 2)) -1 1) sq))))))
+
+    ;; The kinds' squares: attack-rank, square-base, kind-squares, kind-offset
+    ;; as vectors, and how many features there are.
+    (defun numbers ()
+      (let ((rank (make-vector (* kinds 64 64) -1)) (base (make-vector (* kinds 64) 0)) (squares (make-vector kinds 0)) (offset (make-vector kinds 0)))
+        (for-each
+          (lambda (kind)
+            (for-each
+              (lambda (sq)
+                (let ((to (attacks kind sq)))
+                  (vector-set! base (+ (* kind 64) sq) (vector-ref squares kind))
+                  (let loop ((to to) (i 0)) (when (pair? to) (vector-set! rank (+ (* 64 (+ (* kind 64) sq)) (car to)) i) (loop (cdr to) (+ i 1))))
+                  (vector-set! squares kind (+ (vector-ref squares kind) (length to)))))
+              (iota 64)))
+          (iota kinds))
+        (let loop ((kind 0) (all 0))
+          (if (= kind kinds) (list rank base squares offset all)
+            (begin (vector-set! offset kind all) (loop (+ kind 1) (+ all (* 2 (length (list-ref victims (quotient kind 2))) (vector-ref squares kind)))))))))
+
+    (define slots 8)
+    (define reach 7)
+    ;; Where a piece on a square looks: [piece * 64 + square, slot, step], 64
+    ;; for nowhere; and a last row for no piece.
+    (define no-piece 768)
+    (defun looks ()
+      (let ((v (make-vector (* (+ no-piece 1) slots reach) 64)))
+        (for-each
+          (lambda (piece)
+            (for-each
+              (lambda (sq)
+                (for-each-indexed
+                  (lambda (slot squares) (for-each-indexed (lambda (i to) (vector-set! v (+ (* reach (+ (* slots (+ (* piece 64) sq)) slot)) i) to)) squares))
+                  (rays-of (modulo piece 6) (if (< piece 6) -1 1) sq)))
+              (iota 64)))
+          (iota 12))
+        v))
+    (defun for-each-indexed (f xs) (let loop ((xs xs) (i 0)) (when (pair? xs) (f i (car xs)) (loop (cdr xs) (+ i 1)))))
+
+    ;; The tables on a device, for batch-inputs.
+    (defun make-tables (device)
+      (let ((put (lambda (v shape) (to-device (reshape (from-list (vector->list v) 'int64) shape) device))) (numbers (numbers)))
+        (unless (= threat-inputs (list-ref numbers 4)) (error "the threat features are not the engine's"))
+        (hash-map 'device device 'looks (put (looks) (list (+ no-piece 1) slots reach)) 'rank (put (list-ref numbers 0) (list kinds 64 64)) 'base (put (list-ref numbers 1) (list kinds 64))
+          'squares (put (list-ref numbers 2) (list kinds)) 'offset (put (list-ref numbers 3) (list kinds))
+          'victims (put (list->vector (map (lambda (k) (length (list-ref victims (quotient k 2)))) (iota kinds))) (list kinds))
+          'slot (put (list->vector (apply append (map (lambda (vs) (map (lambda (t) (let at ((vs vs) (i 0)) (cond ((null? vs) -1) ((= t (car vs)) i) (else (at (cdr vs) (+ i 1)))))) (iota 6))) victims))) '(5 6)))))
+
+    ;; --- a batch -------------------------------------------------------
+
+    (defun col (t) (unsqueeze t 1))
+    (defun whole (t) (to-dtype t 'int64))
+    ;; Where each bag starts, from the bags' sizes.
+    (defun starts (counts) (t- (cumsum counts 0) counts))
+
+    ;; What turns a side's view: (its king's square, turned . the turn), the
+    ;; board upside down for black and mirrored with the king on files e to h.
+    (defun view-of (piece sq valid side)
+      (let* ((is-king (logical-and valid (t= piece (col (t+ (t* side 6) 5))))) (king (reshape (gather sq 1 (argmax (to-dtype is-king 'uint8) 1 'keepdim)) (shape side)))
+             (flip (t* side 56)) (mirror (t* (whole (t>= (bit-and (bit-xor king flip) 7) 4)) 7)) (turn (bit-xor flip mirror)))
+        (cons (bit-xor king turn) turn)))
+
+    ;; The piece features for one side: (indices starts).
+    (defun piece-features (piece sq valid counts side view)
+      (let* ((king (car view)) (bucket (t+ (t* (shift-right king 3) 4) (bit-and king 7))) (type (tremainder piece 6))
+             (theirs (bit-xor (whole (t>= piece 6)) (col side))) (kind (where (t= type 5) 10 (t+ (t* type 2) theirs))))
+        (list (masked-select (t+ (t+ (t* (col bucket) piece-squares) (t* kind 64)) (bit-xor sq (col (cdr view)))) valid) (starts counts))))
+
+    ;; Every piece that attacks another: (row attacker its-square victim
+    ;; its-square), a 1-D tensor each.
+    (defun find-threats (tables piece sq valid)
+      (let* ((n (car (shape piece))) (device (hash-map-ref tables 'device))
+             ;; The board, 12 for an empty square, and a 65th that is always empty.
+             (board (to-device (full (list n 65) 12 'uint8) device)))
+        (scatter! board 1 (where valid sq 64) (to-dtype (where valid piece 12) 'uint8))
+        (fill! (narrow board 1 64 1) 12)
+        (let* ((wide (list n 32 slots reach))
+               (to (index (hash-map-ref tables 'looks) (where valid (t+ (t* piece 64) sq) no-piece)))
+               (there (t< (reshape (gather board 1 (reshape to (list n (* 32 slots reach)))) wide) 12))
+               ;; The nearest piece along each ray.
+               (first (reshape (gather to 3 (argmax (to-dtype there 'uint8) 3 'keepdim)) (list n 32 slots))) (hit (tany there 3))
+               (at (nonzero hit)) (part (lambda (i) (contiguous (index at (list 'all i))))) (row (part 0)) (entry (part 1)) (square (masked-select first hit))
+               (found (list row (index piece (list row entry)) (index sq (list row entry)) (whole (index board (list row square))) square)))
+          ;; The largest tensors by far: back at once, not at a collection.
+          (for-each tensor-free! (list to there first))
+          found)))
+
+    ;; The threat features for one side: (indices starts).
+    (defun threat-features (tables found n side view)
+      (let* ((get (lambda (k) (hash-map-ref tables k))) (row (list-ref found 0)) (attacker (list-ref found 1)) (victim (list-ref found 3))
+             (turn (index (cdr view) row)) (us (index side row)) (from (bit-xor (list-ref found 2) turn)) (to (bit-xor (list-ref found 4) turn))
+             (type (tremainder attacker 6)) (other (tremainder victim 6)) (kind (t+ (t* type 2) (bit-xor (whole (t>= attacker 6)) us))) (theirs (bit-xor (whole (t>= victim 6)) us))
+             (slot (index (get 'slot) (list type other))) (rank (index (get 'rank) (list kind from to)))
+             ;; Two of a type attack each other: the one on the higher square counts.
+             (keep (logical-and (logical-and (t>= slot 0) (t>= rank 0)) (logical-not (logical-and (t= type other) (t< from to)))))
+             (feature (t+ (t+ (index (get 'offset) kind) (t* (t+ (t* theirs (index (get 'victims) kind)) slot) (index (get 'squares) kind))) (t+ (index (get 'base) (list kind from)) rank))))
+        (list (masked-select feature keep) (starts (bincount (masked-select row keep) #f n)))))
+
+    ;; The inputs of positions given as their pieces, [n, 32] of 16-bit
+    ;; values, and the side to move, [n] (0 white, 1 black), both int64 on
+    ;; the tables' device: (pieces other-pieces bucket threats other-threats),
+    ;; the last two () without `threats`.
+    (defun position-inputs (tables pieces side threats)
+      (let* ((n (car (shape side))) (valid (t< pieces 65535)) (piece (shift-right pieces 6)) (sq (bit-and pieces 63)) (counts (tsum (whole valid) 1)) (other (bit-xor side 1))
+             (ours (view-of piece sq valid side)) (theirs (view-of piece sq valid other))
+             (queen (lambda (who) (whole (tany (logical-and valid (t= piece (col (t+ (t* who 6) 4)))) 1))))
+             (bucket (t+ (t+ (t* (floor-divide (t- counts 2) 4) 4) (t* (queen side) 2)) (queen other))) (found (if threats (find-threats tables piece sq valid) #f)))
+        (list (piece-features piece sq valid counts side ours) (piece-features piece sq valid counts other theirs) bucket
+          (if threats (threat-features tables found n side ours) '()) (if threats (threat-features tables found n other theirs) '()))))
+
+    ;; A batch from rows of a data file (records.eta): position-inputs and
+    ;; then the scores, in centipawns, and results, 0 to 1, for the side to move.
+    (defun batch-inputs (tables rows threats)
+      (let* ((n (car (shape rows))) (bytes (view-dtype (to-device rows (hash-map-ref tables 'device)) 'uint8))
+             (part (lambda (at size type) (view-dtype (contiguous (narrow bytes 1 at size)) type))) (one (lambda (at size type) (reshape (part at size type) (list n)))))
+        (append (position-inputs tables (bit-and (whole (part 0 64 'int16)) 65535) (whole (one 67 1 'uint8)) threats)
+          (list (to-dtype (one 64 2 'int16) 'float32) (t/ (to-dtype (one 66 1 'uint8) 'float32) 2.0)))))
+
+    (define in-pieces car)
+    (define in-other-pieces cadr)
+    (define in-bucket caddr)
+    (defun in-threats (b) (list-ref b 3))
+    (defun in-other-threats (b) (list-ref b 4))
+    (defun in-score (b) (list-ref b 5))
+    (defun in-result (b) (list-ref b 6))))

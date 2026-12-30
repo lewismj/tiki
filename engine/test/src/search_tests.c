@@ -1,3 +1,4 @@
+#include <math.h>
 #include "unity.h"
 #include "search_tests.h"
 
@@ -9,6 +10,7 @@
 #include "../../core/src/transposition.h"
 #include "../../core/src/uci.h"
 #include "../../core/src/bench.h"
+#include "../../core/src/see.h"
 #include "../../core/src/see.h"
 #include "../../core/src/tune.h"
 
@@ -68,13 +70,309 @@ void test_mvv_lva_range_matches_constants() {
     int lowest = INT32_MAX, highest = INT32_MIN;
     for (int attacker = 0; attacker < 12; attacker++) {
         for (int victim = 0; victim < 12; victim++) {
-            const int v = search_const.mvv_lva[attacker][victim];
+            const int v = mvv_lva[attacker][victim];
             if (v < lowest) lowest = v;
             if (v > highest) highest = v;
         }
     }
     TEST_ASSERT_EQUAL_INT(MVV_LVA_MIN, lowest);
     TEST_ASSERT_EQUAL_INT(MVV_LVA_MAX, highest);
+}
+
+/* Test helpers: a node's quiet context at the search state's ply, and a quiet move's main, pawn and
+ * continuation entries set to 'value'. */
+static quiet_ctx_t test_ctx(search_state_t* search_state, board_t* board) {
+    return quiet_ctx(search_state->quiet, board, search_state->ply, search_state->path_moves, false);
+}
+
+static void set_quiet_history(search_state_t* search_state, board_t* board, move_t mv, int16_t value) {
+    const quiet_ctx_t qc = test_ctx(search_state, board);
+    *main_history_entry(&qc, mv) = value;
+    (*qc.pawn)[piece_to(mv)] = value;
+    for (int i = 0; i < CONT_PLIES; i++)
+        if (qc.cont[i]) (*qc.cont[i])[piece_to(mv)] = value;
+}
+
+void test_quiet_history_update() {
+    board_t board;
+    search_state_t search_state;
+    limits_t limits;
+    setup_position("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", &board, &search_state, &limits, 1);
+    const move_t best = parse_move("g1f3", &board), other = parse_move("a2a3", &board);
+    const move_t tried[2] = { other, best };
+    const quiet_ctx_t qc = test_ctx(&search_state, &board);
+    /* Depth 5, no score difference: main and pawn bonus min(-113 + 164 * 5, 2178) = 707, malus
+     * -min(-51 + 160 * 5, 1844) = -749. From the cleared 802: 802 + 707 - 802 * 707 / 16384 = 1475 and
+     * 802 - 749 - 802 * 749 / 16384 = 17; the pawn history from 0: 707 and -749. */
+    quiet_history_update(&qc, tried, 2, best, 5, 0);
+    TEST_ASSERT_EQUAL_INT(1475, *main_history_entry(&qc, best));
+    TEST_ASSERT_EQUAL_INT(17, *main_history_entry(&qc, other));
+    TEST_ASSERT_EQUAL_INT(707, (*qc.pawn)[piece_to(best)]);
+    TEST_ASSERT_EQUAL_INT(-749, (*qc.pawn)[piece_to(other)]);
+    /* The score difference: 64 cp adds HIST_BONUS_SCORE_DIFF (247) to the bonus: 954; capped at
+     * HIST_SCORE_DIFF_MAX by the caller. */
+    quiet_history_clear(search_state.quiet);
+    quiet_history_update(&qc, tried, 2, best, 5, 64);
+    TEST_ASSERT_EQUAL_INT(954, (*qc.pawn)[piece_to(best)]);
+    /* The bonus is capped: depth 20, min(-113 + 3280, 2178) = 2178. */
+    quiet_history_clear(search_state.quiet);
+    quiet_history_update(&qc, tried, 2, best, 20, 0);
+    TEST_ASSERT_EQUAL_INT(2178, (*qc.pawn)[piece_to(best)]);
+}
+
+void test_quiet_history_skips_uncertain_updates() {
+    board_t board;
+    search_state_t search_state;
+    limits_t limits;
+    setup_position("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", &board, &search_state, &limits, 1);
+    const move_t best = parse_move("g1f3", &board);
+    const quiet_ctx_t qc = test_ctx(&search_state, &board);
+    /* One quiet move tried at depth 1: no update; at depth 2 it is updated. */
+    quiet_history_update(&qc, &best, 1, best, 1, 0);
+    TEST_ASSERT_EQUAL_INT(HIST_CLEAR_MAIN, *main_history_entry(&qc, best));
+    quiet_history_update(&qc, &best, 1, best, 2, 0);
+    TEST_ASSERT_TRUE(*main_history_entry(&qc, best) > HIST_CLEAR_MAIN);
+}
+
+void test_history_counter_gravity() {
+    /* v += d - v * |d| / 16384: 16000 + 2000 - 1953 = 16047, under the bound; and symmetric. */
+    int16_t v = 16000;
+    history_counter_update(&v, 2000);
+    TEST_ASSERT_EQUAL_INT(16047, v);
+    v = -16000;
+    history_counter_update(&v, -2000);
+    TEST_ASSERT_EQUAL_INT(-16047, v);
+    for (int i = 0; i < 1000; i++) history_counter_update(&v, -4000);
+    TEST_ASSERT_TRUE(v > -16384 - 4000 && v < -16000);
+}
+
+void test_cont_rows_follow_the_path() {
+    board_t board;
+    search_state_t search_state;
+    limits_t limits;
+    /* Black to move at ply 3 after white e2e4 (ply 0), a null move (ply 1), white d2xd5 capture (ply 2). */
+    setup_position("rnbqkbnr/ppp1pppp/8/3P4/8/8/PPPP1PPP/RNBQKBNR b KQkq - 0 2", &board, &search_state, &limits, 1);
+    const move_t pawn_e4 = encode_move(e2, e4, P, 0, 0, 1, 0, 0, 0);
+    const move_t xd5 = encode_move(e4, d5, P, 0, 1, 0, 0, 0, 0);
+    search_state.path_moves[0] = pawn_e4;
+    search_state.path_moves[1] = 0;
+    search_state.path_moves[2] = xd5;
+    piece_to_history_t* rows[CONT_PLIES];
+    cont_rows_at(search_state.quiet, black, 3, search_state.path_moves, rows);
+    /* 1 back: white's capture xd5 -> [captured][black][white][pawn][d5]; 2 back: the null move, none;
+     * 3 back: white's e4 -> [quiet][black][white][pawn][e4]; 4 back and further: before the root, none. */
+    TEST_ASSERT_TRUE(rows[0] == &search_state.quiet->cont[1][black][white][0][d5]);
+    TEST_ASSERT_NULL(rows[1]);
+    TEST_ASSERT_TRUE(rows[2] == &search_state.quiet->cont[0][black][white][0][e4]);
+    TEST_ASSERT_NULL(rows[3]);
+    TEST_ASSERT_NULL(rows[5]);
+}
+
+void test_quiet_stat_and_order_score() {
+    board_t board;
+    search_state_t search_state;
+    limits_t limits;
+    setup_position("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", &board, &search_state, &limits, 1);
+    /* Ply 6 so every continuation row exists (the path: quiet moves of both sides). */
+    const move_t path[6] = { parse_move("g1f3", &board), encode_move(g8, f6, n, 0, 0, 0, 0, 0, 0),
+                             parse_move("b1c3", &board), encode_move(b8, c6, n, 0, 0, 0, 0, 0, 0),
+                             parse_move("a2a3", &board), encode_move(a7, a6, p, 0, 0, 0, 0, 0, 0) };
+    for (int i = 0; i < 6; i++) search_state.path_moves[i] = path[i];
+    search_state.ply = 6;
+    const move_t mv = parse_move("e2e4", &board);
+    const quiet_ctx_t qc = test_ctx(&search_state, &board);
+    *main_history_entry(&qc, mv) = 1000;
+    (*qc.pawn)[piece_to(mv)] = 400;
+    const int16_t c[6] = { 100, 200, 300, 400, 500, 600 };
+    for (int i = 0; i < 6; i++) (*qc.cont[i])[piece_to(mv)] = c[i];
+    /* stat: main + 1, 2 and 4 plies back = 1000 + 100 + 200 + 400. */
+    TEST_ASSERT_EQUAL_INT(1700, quiet_stat(&qc, mv));
+    /* order: main + pawn + c1 + c2 * 1019/1024 + c4 * 555/1024 + c6 * 582/1024 = 1000 + 400 + 100 + 199 + 216 + 341. */
+    TEST_ASSERT_EQUAL_INT(2256, quiet_order_score(&qc, mv));
+    search_state.ply = 0;
+}
+
+void test_threat_terms_in_quiet_order() {
+    board_t board;
+    search_state_t search_state;
+    limits_t limits;
+    /* The white knight on d4 is attacked by the pawn on e5: leaving earns +4000; c3 -> b5 moves into
+     * the a6 pawn's attack (-4000). */
+    setup_position("4k3/8/p7/4p3/3N4/2N5/8/4K3 w - - 0 1", &board, &search_state, &limits, 1);
+    const quiet_ctx_t qc = test_ctx(&search_state, &board);
+    const move_t escape = parse_move("d4f3", &board), enter = parse_move("c3b5", &board), plain = parse_move("c3e2", &board);
+    TEST_ASSERT_EQUAL_INT(quiet_order_score(&qc, plain) + THREAT_SQUARE -
+                          (*main_history_entry(&qc, plain) - *main_history_entry(&qc, escape)),
+                          quiet_order_score(&qc, escape));
+    TEST_ASSERT_TRUE(quiet_order_score(&qc, enter) < quiet_order_score(&qc, plain) - THREAT_SQUARE / 2);
+    TEST_ASSERT_TRUE(qc.threats.pawns & (1ULL << d4));
+}
+
+void test_node_cache() {
+    quiet_history_t* tables = &main_quiet_history;
+    quiet_history_clear(tables);
+    tables->node_cache_generation = 1;
+    node_cache_entry_t* e = node_cache_entry(tables, 0x1234);
+    TEST_ASSERT_NOT_NULL(e);
+    node_cache_add(e, 11, 300);
+    node_cache_add(e, 22, 100);
+    node_cache_add(e, 11, 100);
+    TEST_ASSERT_EQUAL_UINT64(500, e->nodes_sum);
+    /* The same position finds it again; another one in the slot is refused in this generation, taken next. */
+    TEST_ASSERT_TRUE(node_cache_entry(tables, 0x1234) == e);
+    TEST_ASSERT_NULL(node_cache_entry(tables, 0x1234 + NODE_CACHE_SIZE));
+    tables->node_cache_generation = 2;
+    TEST_ASSERT_TRUE(node_cache_entry(tables, 0x1234 + NODE_CACHE_SIZE) == e);
+    TEST_ASSERT_EQUAL_UINT64(0, e->nodes_sum);
+    quiet_history_clear(tables);
+}
+
+void test_quiet_history_new_search() {
+    search_state_t search_state;
+    init_search_state(&search_state);
+    TEST_ASSERT_EQUAL_INT(HIST_CLEAR_MAIN, search_state.quiet->main[0][0][0][0]);
+    TEST_ASSERT_EQUAL_INT(HIST_CLEAR_CONT, search_state.quiet->cont[0][0][0][0][0][0]);
+    search_state.quiet->main[white][1][0][100] = 800;
+    search_state.quiet->pawn[black][7][50] = -400;
+    search_state.quiet->cont[0][white][black][1][10][20] = 1000;
+    search_state.killer_moves[3] = 77;
+    /* Before each 'go': main and pawn x 7/8, continuation kept, killers emptied. */
+    clear_pv_table(&search_state);
+    TEST_ASSERT_EQUAL_INT(700, search_state.quiet->main[white][1][0][100]);
+    TEST_ASSERT_EQUAL_INT(-350, search_state.quiet->pawn[black][7][50]);
+    TEST_ASSERT_EQUAL_INT(1000, search_state.quiet->cont[0][white][black][1][10][20]);
+    TEST_ASSERT_EQUAL_UINT32(0, search_state.killer_moves[3]);
+}
+
+void test_lmr_tables_match_formula() {
+    /* PLY_GRAIN * (bias + scale * ln d * ln m), truncated; the table's log differs from libm's by ~1e-7. */
+    for (int d = 1; d < LMR_TABLE_SIZE; d += 7) {
+        for (int m = 1; m < LMR_TABLE_SIZE; m += 5) {
+            const double l = log((double) d) * log((double) m);
+            const int quiet = (int) (PLY_GRAIN * (LMR_QUIET_BIAS / 1000.0 + LMR_QUIET_SCALE / 1000.0 * l));
+            const int capture = (int) (PLY_GRAIN * (LMR_CAPTURE_BIAS / 1000.0 + LMR_CAPTURE_SCALE / 1000.0 * l));
+            TEST_ASSERT_INT_WITHIN(1, quiet, lmr_quiet_table[d][m]);
+            TEST_ASSERT_INT_WITHIN(1, capture, lmr_capture_table[d][m]);
+        }
+    }
+    TEST_ASSERT_EQUAL_INT(0, lmr_quiet_table[0][5]);
+    TEST_ASSERT_EQUAL_INT(0, lmr_capture_table[5][0]);
+}
+
+void test_lmr_reduction_terms() {
+    /* Quiet, depth 6, move 10, non-PV, cut node, not improving, stat 0: table + 240 + 2928 + 608 - 6877 / 15,
+     * rounded to the nearest ply. */
+    const int q = lmr_quiet_table[6][10];
+    int expected = (q + LMR_QUIET_NON_PV + LMR_QUIET_CUT_NODE + LMR_QUIET_NOT_IMPROVING - LMR_STAT_OFFSET / LMR_STAT_DIV +
+                    PLY_GRAIN / 2) / PLY_GRAIN;
+    TEST_ASSERT_EQUAL_INT(expected, lmr_reduction(6, 10, 4, false, true, false, false, true, 0, false, false, 0, false, 0));
+    /* Each term moves it its own way: a refutation, a check, a deep TT entry less; a TT capture more. */
+    const int base = lmr_reduction(12, 20, 4, false, false, true, false, true, 0, false, false, 0, false, 0);
+    TEST_ASSERT_TRUE(lmr_reduction(12, 20, 4, false, false, true, false, true, 0, false, true, 0, false, 0) < base);
+    TEST_ASSERT_TRUE(lmr_reduction(12, 20, 4, false, false, true, true, true, 0, false, false, 0, false, 0) < base);
+    TEST_ASSERT_TRUE(lmr_reduction(12, 20, 4, false, false, true, false, true, 0, true, false, 0, false, 0) > base);
+    /* A good history reduces less: stat 15360 is a ply. */
+    TEST_ASSERT_EQUAL_INT(base - 1, lmr_reduction(12, 20, 4, false, false, true, false, true, LMR_STAT_DIV * PLY_GRAIN, false,
+                                                  false, 0, false, 0));
+    /* A large correction (the network has been off here) reduces less: a ply is (PLY_GRAIN / LMR_CORRECTION) cp. */
+    TEST_ASSERT_TRUE(lmr_reduction(12, 20, 4, false, false, true, false, true, 0, false, false, 0, false,
+                                   (PLY_GRAIN + LMR_CORRECTION - 1) / LMR_CORRECTION) < base);
+    /* Captures: the capture table, a winning capture less, at a cut node more. */
+    const int c = lmr_capture_table[8][12];
+    expected = (c - LMR_CAPTURE_WINNING + LMR_CAPTURE_CUT_NODE + PLY_GRAIN / 2) / PLY_GRAIN;
+    TEST_ASSERT_EQUAL_INT(expected, lmr_reduction(8, 12, 3, false, true, true, false, false, 0, false, false, 2, false, 0));
+    /* PV nodes: PLY_GRAIN * depth / (1 + ply + depth) less. */
+    expected = (lmr_quiet_table[6][10] - LMR_STAT_OFFSET / LMR_STAT_DIV - PLY_GRAIN * 6 / (1 + 2 + 6) + PLY_GRAIN / 2) / PLY_GRAIN;
+    TEST_ASSERT_EQUAL_INT(expected, lmr_reduction(6, 10, 2, true, false, true, false, true, 0, false, false, 0, false, 0));
+}
+
+void test_move_loop_pruning_thresholds() {
+    /* LMP: 4 + d^2 improving, 4 + d^2 / 2 not. */
+    TEST_ASSERT_EQUAL_INT(13, lmp_threshold(3, true));
+    TEST_ASSERT_EQUAL_INT(8, lmp_threshold(3, false));
+    /* History pruning: -234 * d - 148 * d^2. */
+    TEST_ASSERT_EQUAL_INT(-1060, history_prune_threshold(2));
+    /* Futility: 19.2 cp * d^2 + stat / 638. */
+    TEST_ASSERT_EQUAL_INT(76 + 1, futility_margin(2, 638));
+    /* The reduced depth estimate: quiet moves after the first, the quiet table's rounded reduction, at least 1. */
+    TEST_ASSERT_EQUAL_INT(7, lmr_depth_estimate(7, 0, true));
+    TEST_ASSERT_EQUAL_INT(7, lmr_depth_estimate(7, 5, false));
+    TEST_ASSERT_EQUAL_INT(7 - (lmr_quiet_table[7][6] + PLY_GRAIN / 2) / PLY_GRAIN, lmr_depth_estimate(7, 5, true));
+    TEST_ASSERT_EQUAL_INT(1, lmr_depth_estimate(2, 40, true));
+}
+
+void test_see_ge_pins() {
+    board_t board;
+    /* Rxe6: the e6 knight's defender d7 is pinned to e8 by b5, so it doesn't recapture: a knight won. */
+    parse_fen("4k3/3p4/4n3/1B6/8/8/8/4R1K1 w - - 0 1", &board);
+    TEST_ASSERT_TRUE(see_ge_pins(&board, parse_move("e1e6", &board), 0));
+    /* Without the pin the pawn recaptures: rook for knight. */
+    parse_fen("4k3/3p4/4n3/8/8/8/8/4R1K1 w - - 0 1", &board);
+    TEST_ASSERT_FALSE(see_ge_pins(&board, parse_move("e1e6", &board), 0));
+    /* Bishop for knight is even at see_ge_pins' values (300 each), losing at see's (330 vs 320). */
+    parse_fen("4k3/3p4/4n3/8/2B5/8/8/6K1 w - - 0 1", &board);
+    TEST_ASSERT_TRUE(see_ge_pins(&board, parse_move("c4e6", &board), 0));
+    TEST_ASSERT_FALSE(see_ge(&board, parse_move("c4e6", &board), 0));
+    /* The queen on a5 pins the knight on c3, so ...Nxe4 wins the pawn, whatever stands on a1 or e5. */
+    parse_fen("r1b1kb1r/pp1ppppp/2n2n2/q2P4/2P5/2N5/PP2PPPP/R1BQKBNR w KQkq - 0 1", &board);
+    TEST_ASSERT_FALSE(see_ge_pins(&board, parse_move("e2e4", &board), 0));
+    TEST_ASSERT_FALSE(see_ge_pins(&board, parse_move("e2e4", &board), -99));
+    TEST_ASSERT_TRUE(see_ge_pins(&board, parse_move("e2e4", &board), -100));
+    /* With a bishop on d2 it isn't pinned, and the pawn is defended. */
+    parse_fen("r1b1kb1r/pp1ppppp/2n2n2/q2P4/2P5/2N5/PP1BPPPP/R2QKBNR w KQkq - 0 1", &board);
+    TEST_ASSERT_TRUE(see_ge_pins(&board, parse_move("e2e4", &board), 0));
+}
+
+void test_ref_capture_class() {
+    board_t board;
+    /* Nxe6 wins (knight below bishop), Bxe6 is good (even), Rxe6 with the pawn recapturing loses. */
+    parse_fen("4k3/3p4/4b3/2N5/8/8/8/4R1K1 w - - 0 1", &board);
+    TEST_ASSERT_EQUAL_INT(2, ref_capture_class(&board, parse_move("c5e6", &board)));
+    TEST_ASSERT_EQUAL_INT(0, ref_capture_class(&board, parse_move("e1e6", &board)));
+    parse_fen("4k3/3p4/4n3/8/2B5/8/8/6K1 w - - 0 1", &board);
+    TEST_ASSERT_EQUAL_INT(1, ref_capture_class(&board, parse_move("c4e6", &board)));
+    /* A promotion without a capture is below the good captures. */
+    parse_fen("4k3/P7/8/8/8/8/8/6K1 w - - 0 1", &board);
+    TEST_ASSERT_EQUAL_INT(0, ref_capture_class(&board, parse_move("a7a8q", &board)));
+}
+
+void test_killer_and_counter_scores() {
+    board_t board;
+    search_state_t search_state;
+    limits_t limits;
+    setup_position("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", &board, &search_state, &limits, 1);
+    const move_t killer = parse_move("g1f3", &board), counter = parse_move("b1c3", &board), quiet = parse_move("a2a3", &board);
+    search_state.killer_moves[0] = killer;
+    /* The counter move answers the move that led here (none at the root): with a previous move it is
+     * stored at a fail high and scored just under the killer. */
+    search_state.path_moves[0] = encode_move(e7, e5, p, 0, 0, 1, 0, 0, 0);
+    search_state.ply = 1;
+    search_state.killer_moves[1] = killer;
+    const quiet_ctx_t qc = test_ctx(&search_state, &board);
+    quiet_history_update(&qc, &counter, 1, counter, 5, 0);
+    TEST_ASSERT_EQUAL_UINT32(counter, counter_move(&qc));
+    TEST_ASSERT_EQUAL_INT(KILLER_SCORE, score_move(killer, 0, &board, &search_state));
+    TEST_ASSERT_EQUAL_INT(COUNTER_SCORE, score_move(counter, 0, &board, &search_state));
+    TEST_ASSERT_TRUE(score_move(quiet, 0, &board, &search_state) < COUNTER_SCORE);
+    search_state.ply = 0;
+}
+
+void test_prior_counter_move_bonus() {
+    board_t board;
+    search_state_t search_state;
+    limits_t limits;
+    /* A fail low at a node raises the quiet move that led to it in the parent's continuation history:
+     * min(1200, 120 * depth - 100), weighted per ply back. */
+    setup_position("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", &board, &search_state, &limits, 1);
+    const move_t first = parse_move("g1f3", &board);
+    const move_t reply = encode_move(g8, f6, n, 0, 0, 0, 0, 0, 0);
+    search_state.path_moves[0] = first;
+    piece_to_history_t* rows[CONT_PLIES];
+    cont_rows_at(search_state.quiet, black, 1, search_state.path_moves, rows);
+    TEST_ASSERT_NOT_NULL(rows[0]);
+    const int before = (*rows[0])[piece_to(reply)];
+    cont_history_update(rows, reply, 5 * PRIOR_CMH_SCALE - PRIOR_CMH_BIAS);
+    TEST_ASSERT_EQUAL_INT(before + 500 - before * 500 / HISTORY_GRAVITY, (*rows[0])[piece_to(reply)]);
 }
 
 void test_pv_flag_applies_to_one_node() {
@@ -94,19 +392,20 @@ void test_pv_flag_applies_to_one_node() {
     TEST_ASSERT_TRUE(index >= 0);
 
     /* The PV move is also the TT move, so it's scored as the TT move and the flag isn't used... */
+    const quiet_ctx_t qc = test_ctx(&search_state, &board);
     search_state.pv_table[0][0] = pv_move;
     search_state.score_pv = true;
-    score_moves(&buffer, scores, pv_move, &board, &search_state);
+    score_moves(&buffer, scores, pv_move, &board, &search_state, &qc);
     TEST_ASSERT_EQUAL_INT(TT_MOVE_SCORE, scores[index]);
     TEST_ASSERT_FALSE(search_state.score_pv);
 
     /* ...and the next node to score the same move at this ply doesn't get it as the PV move. */
-    score_moves(&buffer, scores, 0, &board, &search_state);
-    TEST_ASSERT_TRUE(scores[index] < KILLER_2_SCORE);
+    score_moves(&buffer, scores, 0, &board, &search_state, &qc);
+    TEST_ASSERT_TRUE(scores[index] < COUNTER_SCORE);
 
     /* Flagged and not the TT move, it's scored as the PV move. */
     search_state.score_pv = true;
-    score_moves(&buffer, scores, 0, &board, &search_state);
+    score_moves(&buffer, scores, 0, &board, &search_state, &qc);
     TEST_ASSERT_EQUAL_INT(PV_MOVE_SCORE, scores[index]);
     TEST_ASSERT_FALSE(search_state.score_pv);
 }
@@ -116,8 +415,8 @@ void test_search_at_max_ply() {
     search_state_t search_state;
     limits_t limits;
 
-    /* A search reaching MAX_PLY (check extensions keep the depth up) returns the static eval
-     * there, within the tables: the PV lengths stay inside the path. */
+    /* A search reaching MAX_PLY returns the static eval there, within the tables: the PV lengths
+     * stay inside the path. */
     setup_position("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", &board, &search_state, &limits, 3);
     nnue_reset(&search_state.nnue);
     search_state.ply = MAX_PLY - 2;
@@ -132,21 +431,19 @@ void test_search_at_max_ply() {
 void test_search_tables_cleared_between_searches() {
     search_state_t search_state;
     init_search_state(&search_state);
-    search_state.history_moves[N][f3] = 123;
-    search_state.history_moves[n][c6] = -77;
-    search_state.killer_moves[0][3] = 77;
+    search_state.quiet->main[white][0][0][g1 * 64 + f3] = 1600;
+    search_state.killer_moves[3] = 77;
     search_state.pv_table[0][0] = 88;
 
-    /* Before each 'go': the path tables are emptied, history is halved. */
+    /* Before each 'go': the path tables are emptied, the main history x 7/8. */
     clear_pv_table(&search_state);
-    TEST_ASSERT_EQUAL_INT(61, search_state.history_moves[N][f3]);
-    TEST_ASSERT_EQUAL_INT(-38, search_state.history_moves[n][c6]);
-    TEST_ASSERT_EQUAL_UINT32(0, search_state.killer_moves[0][3]);
+    TEST_ASSERT_EQUAL_INT(1400, search_state.quiet->main[white][0][0][g1 * 64 + f3]);
+    TEST_ASSERT_EQUAL_UINT32(0, search_state.killer_moves[3]);
     TEST_ASSERT_EQUAL_UINT32(0, search_state.pv_table[0][0]);
 
-    /* A new game ('ucinewgame') starts with no history. */
+    /* A new game ('ucinewgame') starts from the cleared values. */
     init_search_state(&search_state);
-    TEST_ASSERT_EQUAL_INT(0, search_state.history_moves[N][f3]);
+    TEST_ASSERT_EQUAL_INT(HIST_CLEAR_MAIN, search_state.quiet->main[white][0][0][g1 * 64 + f3]);
 }
 
 void test_search_stalemate_root() {
@@ -223,8 +520,8 @@ void test_time_limit_stops_at_first_check() {
     search_state_t search_state;
     limits_t limits;
 
-    /* Already out of time, the first check (at 2048 nodes) stops the search. */
-    setup_position("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", &board, &search_state, &limits, 10);
+    /* Already out of time, the first check (at 2048 nodes) stops the search (deep enough not to finish first). */
+    setup_position("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", &board, &search_state, &limits, 40);
     limits.time_set = true;
     limits.stop_time = 0;
     limits.soft_stop_time = UINT64_MAX; /* Only the hard limit, the soft one would stop after depth 1. */
@@ -234,6 +531,20 @@ void test_time_limit_stops_at_first_check() {
     TEST_ASSERT_EQUAL_UINT64(1, limits.time_checks);
     TEST_ASSERT_TRUE(search_state.nodes >= 2048 && search_state.nodes < 2 * 2048);
     TEST_ASSERT_TRUE(make_move(&board, mv));
+}
+
+void test_only_legal_move() {
+    board_t board;
+    /* In check from an unprotected queen, the king can only take it. */
+    parse_fen("k7/8/8/8/8/8/6q1/7K w - - 0 1", &board);
+    const move_t only = only_legal_move(&board);
+    TEST_ASSERT_EQUAL_INT(h1, get_source_square(only));
+    TEST_ASSERT_EQUAL_INT(g2, get_target_square(only));
+    /* More than one move, or none (stalemate): 0. */
+    parse_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", &board);
+    TEST_ASSERT_EQUAL_INT(0, only_legal_move(&board));
+    parse_fen("k7/8/8/8/8/8/5q2/7K w - - 0 1", &board);
+    TEST_ASSERT_EQUAL_INT(0, only_legal_move(&board));
 }
 
 void test_tm_scale() {
@@ -314,16 +625,18 @@ void test_quiescence_sees_quiet_queen_promotion() {
     TEST_ASSERT_TRUE(score > stand_pat + 500);
 }
 
-void test_check_extended_at_horizon() {
+void test_mate_seen_at_horizon() {
     board_t board;
     search_state_t search_state;
     limits_t limits;
 
-    /* Mated, searched at depth 0. Without the extension this went to qsearch and stood pat. */
+    /* Mated, searched at depth 0: in check the qsearch searches every evasion, there are none. */
     setup_position("R5k1/5ppp/8/8/8/8/5PPP/6K1 b - - 0 1", &board, &search_state, &limits, 0);
     TEST_ASSERT_EQUAL_INT(-MATE_VALUE, negamax(-INF, INF, 0, &board, &search_state, &limits));
+    /* Below depth 0 (a negative extension) it's the qsearch too. */
+    TEST_ASSERT_EQUAL_INT(-MATE_VALUE, negamax(-INF, INF, -2, &board, &search_state, &limits));
 
-    /* Mate in 1 at depth 1: Rd8+ leaves the reply at depth 0, it must still see the mate. */
+    /* Mate in 1 at depth 1: Rd8+ leaves the reply at depth 0, the qsearch still sees the mate. */
     setup_position("6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1", &board, &search_state, &limits, 1);
     TEST_ASSERT_EQUAL_INT(MATE_VALUE - 1, negamax(-INF, INF, 1, &board, &search_state, &limits));
 }
@@ -389,20 +702,24 @@ void test_null_move_guards() {
 }
 
 void test_null_move_depth() {
-    /* depth - (base + depth / div + min((eval - beta) / eval_div, eval_max)), at least 0. */
+    /* depth - (base + depth * rate + min((eval - beta) / eval_div * PLY_GRAIN, eval_max)) / PLY_GRAIN, at least 0. */
     for (int depth = NMP_MIN_DEPTH; depth <= 30; depth++) {
-        const int base = depth - NMP_R_BASE - depth / NMP_R_DEPTH_DIV;
+        const int base = depth - (NMP_R_BASE + depth * NMP_R_DEPTH_RATE) / PLY_GRAIN;
         TEST_ASSERT_EQUAL_INT(base > 0 ? base : 0, null_move_depth(depth, 0, 0));
-        const int far = depth - NMP_R_BASE - depth / NMP_R_DEPTH_DIV - NMP_R_EVAL_MAX;
+        const int far = depth - (NMP_R_BASE + depth * NMP_R_DEPTH_RATE + NMP_R_EVAL_MAX) / PLY_GRAIN;
         TEST_ASSERT_EQUAL_INT(far > 0 ? far : 0, null_move_depth(depth, 100000, 0));
-        /* The eval term grows by one per NMP_R_EVAL_DIV above beta. */
+        /* The eval term counts whole plies: just under NMP_R_EVAL_DIV above beta adds nothing, NMP_R_EVAL_DIV a ply. */
+        TEST_ASSERT_EQUAL_INT(null_move_depth(depth, 0, 0), null_move_depth(depth, NMP_R_EVAL_DIV - 1, 0));
+        const int one = depth - (NMP_R_BASE + depth * NMP_R_DEPTH_RATE + PLY_GRAIN) / PLY_GRAIN;
+        TEST_ASSERT_EQUAL_INT(one > 0 ? one : 0, null_move_depth(depth, NMP_R_EVAL_DIV, 0));
+        /* More eval above beta, never a deeper null search. */
         TEST_ASSERT_TRUE(null_move_depth(depth, NMP_R_EVAL_DIV, 0) <= null_move_depth(depth, NMP_R_EVAL_DIV - 1, 0));
         /* Always shallower than the node, never below qsearch. */
         TEST_ASSERT_TRUE(null_move_depth(depth, 0, 0) < depth && null_move_depth(depth, 100000, 0) >= 0);
         TEST_ASSERT_TRUE(null_move_depth(depth + 1, 0, 0) >= null_move_depth(depth, 0, 0));
     }
     /* At the shallowest depths (up to NMP_R_BASE) the null move goes straight to qsearch. */
-    for (int depth = 1; depth <= NMP_R_BASE; depth++) TEST_ASSERT_EQUAL_INT(0, null_move_depth(depth, 0, 0));
+    for (int depth = 1; depth <= NMP_R_BASE / PLY_GRAIN; depth++) TEST_ASSERT_EQUAL_INT(0, null_move_depth(depth, 0, 0));
 }
 
 void test_null_move_verification_restores_state() {
@@ -418,58 +735,7 @@ void test_null_move_verification_restores_state() {
     TEST_ASSERT_TRUE(score > 300);
 }
 
-void test_history_bonus_and_bound() {
-    search_state_t search_state;
-    init_search_state(&search_state);
-    const move_t mv = encode_move(g1, f3, N, 0, 0, 0, 0, 0, 0);
-    const int32_t* h = &search_state.history_moves[N][f3];
 
-    /* From zero the bonus is 16 * depth^2... */
-    update_history(&search_state, mv, 3);
-    TEST_ASSERT_EQUAL_INT(144, *h);
-
-    /* ...capped at 1600 from depth 10. */
-    search_state.history_moves[N][f3] = 0;
-    update_history(&search_state, mv, 10);
-    TEST_ASSERT_EQUAL_INT(1600, *h);
-    search_state.history_moves[N][f3] = 0;
-    update_history(&search_state, mv, 40);
-    TEST_ASSERT_EQUAL_INT(1600, *h);
-
-    /* Deep, long searches saturate at HISTORY_MAX instead of growing without bound. */
-    for (int i = 0; i < 100000; i++) update_history(&search_state, mv, 40);
-    TEST_ASSERT_TRUE(*h <= HISTORY_MAX);
-    TEST_ASSERT_TRUE(*h > HISTORY_MAX * 9 / 10);
-
-    /* Near the bound the same bonus adds less than it did from zero. */
-    search_state.history_moves[N][f3] = HISTORY_MAX / 2;
-    update_history(&search_state, mv, 10);
-    TEST_ASSERT_EQUAL_INT(HISTORY_MAX / 2 + 1600 - (HISTORY_MAX / 2) * 1600 / HISTORY_MAX, *h);
-}
-
-void test_history_malus_and_bound() {
-    search_state_t search_state;
-    init_search_state(&search_state);
-    const move_t mv = encode_move(g1, f3, N, 0, 0, 0, 0, 0, 0);
-    const int32_t* h = &search_state.history_moves[N][f3];
-
-    /* From zero the malus is 16 * depth^2, and a bonus of the same depth from there lands back
-     * near zero (gravity adds 144 * 144 / HISTORY_MAX = 2 as it pulls toward the opposite sign). */
-    penalise_history(&search_state, mv, 3);
-    TEST_ASSERT_EQUAL_INT(-144, *h);
-    update_history(&search_state, mv, 3);
-    TEST_ASSERT_EQUAL_INT(144 * 144 / HISTORY_MAX, *h);
-
-    /* Saturates at -HISTORY_MAX. */
-    for (int i = 0; i < 100000; i++) penalise_history(&search_state, mv, 40);
-    TEST_ASSERT_TRUE(*h >= -HISTORY_MAX);
-    TEST_ASSERT_TRUE(*h < -HISTORY_MAX * 9 / 10);
-
-    /* Near the bound the same malus takes off less than it did from zero. */
-    search_state.history_moves[N][f3] = -HISTORY_MAX / 2;
-    penalise_history(&search_state, mv, 10);
-    TEST_ASSERT_EQUAL_INT(-HISTORY_MAX / 2 - 1600 + (HISTORY_MAX / 2) * 1600 / HISTORY_MAX, *h);
-}
 
 void test_penalised_quiet_stays_above_losing_captures() {
     board_t board;
@@ -481,7 +747,7 @@ void test_penalised_quiet_stays_above_losing_captures() {
     const move_t quiet = parse_move("g1f3", &board);
     const move_t losing_capture = parse_move("h5f7", &board);
 
-    for (int i = 0; i < 100000; i++) penalise_history(&search_state, quiet, 40);
+    set_quiet_history(&search_state, &board, quiet, -16384);
     TEST_ASSERT_TRUE(score_move(losing_capture, 0, &board, &search_state) < 0);
     TEST_ASSERT_TRUE(score_move(quiet, 0, &board, &search_state) >
                      score_move(losing_capture, 0, &board, &search_state));
@@ -498,8 +764,8 @@ void test_history_stays_below_killers_and_captures() {
     const move_t killer = parse_move("b1c3", &board);
     const move_t capture = parse_move("e4d5", &board);
 
-    for (int i = 0; i < 100000; i++) update_history(&search_state, quiet, 40);
-    search_state.killer_moves[1][0] = killer; /* Second killer, the lower of the two. */
+    set_quiet_history(&search_state, &board, quiet, 16383);
+    search_state.killer_moves[0] = killer;
 
     const int quiet_score = score_move(quiet, 0, &board, &search_state);
     const int killer_score = score_move(killer, 0, &board, &search_state);
@@ -519,13 +785,13 @@ void test_queen_promotion_ordered_with_captures() {
     const move_t knight = parse_move("b7b8n", &board);
     const move_t quiet = parse_move("e1e2", &board);
     const move_t killer = parse_move("e1d1", &board);
-    for (int i = 0; i < 100000; i++) update_history(&search_state, quiet, 40);
-    search_state.killer_moves[0][0] = killer;
+    set_quiet_history(&search_state, &board, quiet, 16383);
+    search_state.killer_moves[0] = killer;
 
     TEST_ASSERT_EQUAL_INT(QUEEN_PROMOTION_SCORE, score_move(queen, 0, &board, &search_state));
     TEST_ASSERT_TRUE(score_move(queen, 0, &board, &search_state) > score_move(killer, 0, &board, &search_state));
     TEST_ASSERT_TRUE(score_move(queen, 0, &board, &search_state) > score_move(quiet, 0, &board, &search_state));
-    TEST_ASSERT_TRUE(score_move(knight, 0, &board, &search_state) < KILLER_2_SCORE);
+    TEST_ASSERT_TRUE(score_move(knight, 0, &board, &search_state) < COUNTER_SCORE);
 }
 
 void test_capture_history_shifts_captures_within_band() {
@@ -545,7 +811,7 @@ void test_capture_history_shifts_captures_within_band() {
     for (int i = 0; i < 100000; i++) penalise_capture_history(&search_state, &board, capture, 40);
     TEST_ASSERT_EQUAL_INT(-CAPTURE_HISTORY_MAX, search_state.capture_history[P][d5][0]);
     TEST_ASSERT_EQUAL_INT(base - CAPTURE_HISTORY_SPAN, score_move(capture, 0, &board, &search_state));
-    TEST_ASSERT_TRUE(score_move(capture, 0, &board, &search_state) > KILLER_1_SCORE);
+    TEST_ASSERT_TRUE(score_move(capture, 0, &board, &search_state) > KILLER_SCORE);
 
     /* Halved before each search, like quiet history. */
     clear_pv_table(&search_state);
@@ -584,7 +850,7 @@ void test_losing_capture_with_history_stays_under_quiets() {
     const move_t quiet = parse_move("g1f3", &board);
     const move_t losing_capture = parse_move("h5f7", &board);
     for (int i = 0; i < 100000; i++) {
-        penalise_history(&search_state, quiet, 40);
+        set_quiet_history(&search_state, &board, quiet, -16384);
         update_capture_history(&search_state, &board, losing_capture, 40);
     }
     TEST_ASSERT_TRUE(score_move(losing_capture, 0, &board, &search_state) < score_move(quiet, 0, &board, &search_state));
@@ -632,23 +898,59 @@ void test_losing_capture_ordered_after_quiet_moves() {
 }
 
 void test_reverse_futility_guards() {
-    /* Eval 500 above beta 0 at depth 3: 500 - 3 * RFP_MARGIN >= 0. */
-    TEST_ASSERT_TRUE(can_reverse_futility_prune(3, 500, 0, false, false, 1, false));
-    /* Margin grows with depth. */
-    TEST_ASSERT_FALSE(can_reverse_futility_prune(3, 3 * RFP_MARGIN - 1, 0, false, false, 1, false));
-    TEST_ASSERT_TRUE(can_reverse_futility_prune(3, 3 * RFP_MARGIN, 0, false, false, 1, false));
+    const int m3 = rfp_margin(3, false, false, true);
+    TEST_ASSERT_EQUAL_INT(3 * RFP_MARGIN, m3);
+    /* The margin: eval this far above beta is pruned, one less isn't. */
+    TEST_ASSERT_FALSE(can_reverse_futility_prune(3, m3 - 1, 0, false, false, 1, m3));
+    TEST_ASSERT_TRUE(can_reverse_futility_prune(3, m3, 0, false, false, 1, m3));
     /* Too deep, in check, PV node, root, mate bound. */
-    TEST_ASSERT_FALSE(can_reverse_futility_prune(RFP_MAX_DEPTH + 1, 5000, 0, false, false, 1, false));
-    TEST_ASSERT_FALSE(can_reverse_futility_prune(3, 500, 0, true, false, 1, false));
-    TEST_ASSERT_FALSE(can_reverse_futility_prune(3, 500, 0, false, true, 1, false));
-    TEST_ASSERT_FALSE(can_reverse_futility_prune(3, 500, 0, false, false, 0, false));
-    TEST_ASSERT_FALSE(can_reverse_futility_prune(3, MATE_VALUE, MATE_VALUE - 10, false, false, 1, false));
-    /* Improving: the margin is RFP_IMPROVING smaller. */
-    TEST_ASSERT_FALSE(can_reverse_futility_prune(3, 3 * RFP_MARGIN - RFP_IMPROVING - 1, 0, false, false, 1, true));
-    TEST_ASSERT_TRUE(can_reverse_futility_prune(3, 3 * RFP_MARGIN - RFP_IMPROVING, 0, false, false, 1, true));
-    TEST_ASSERT_FALSE(can_reverse_futility_prune(3, 3 * RFP_MARGIN - RFP_IMPROVING, 0, false, false, 1, false));
-    /* At depth 1 an improving position still needs a positive margin (RFP_IMPROVING < RFP_MARGIN). */
-    TEST_ASSERT_FALSE(can_reverse_futility_prune(1, 0, 0, false, false, 1, true));
+    TEST_ASSERT_FALSE(can_reverse_futility_prune(RFP_MAX_DEPTH + 1, 5000, 0, false, false, 1, m3));
+    TEST_ASSERT_FALSE(can_reverse_futility_prune(3, 5000, 0, true, false, 1, m3));
+    TEST_ASSERT_FALSE(can_reverse_futility_prune(3, 5000, 0, false, true, 1, m3));
+    TEST_ASSERT_FALSE(can_reverse_futility_prune(3, 5000, 0, false, false, 0, m3));
+    TEST_ASSERT_FALSE(can_reverse_futility_prune(3, MATE_VALUE, MATE_VALUE - 10, false, false, 1, m3));
+    /* Each term makes the margin smaller, down to RFP_MIN_MARGIN. */
+    int expected = 3 * RFP_MARGIN - RFP_IMPROVING;
+    TEST_ASSERT_EQUAL_INT(expected > RFP_MIN_MARGIN ? expected : RFP_MIN_MARGIN, rfp_margin(3, true, false, true));
+    expected = 3 * RFP_MARGIN - RFP_OPP_WORSENING;
+    TEST_ASSERT_EQUAL_INT(expected > RFP_MIN_MARGIN ? expected : RFP_MIN_MARGIN, rfp_margin(3, false, true, true));
+    expected = 3 * RFP_MARGIN - 3 * RFP_NO_TT;
+    TEST_ASSERT_EQUAL_INT(expected > RFP_MIN_MARGIN ? expected : RFP_MIN_MARGIN, rfp_margin(3, false, false, false));
+    TEST_ASSERT_TRUE(rfp_margin(1, true, true, false) >= RFP_MIN_MARGIN);
+    /* The score: static eval moved RFP_BETA_BLEND / 1024 of the way to beta, between the two. */
+    const int score = rfp_score(400, 0);
+    TEST_ASSERT_TRUE(score >= 0 && score <= 400);
+    TEST_ASSERT_EQUAL_INT((int) ((400LL * (1024 - RFP_BETA_BLEND)) / 1024), score);
+    /* Opponent worsening: the two evals sum to more than the margin; never after a check (-INF). */
+    TEST_ASSERT_TRUE(is_opp_worsening(RFP_OPP_WORSENING_MARGIN, 1));
+    TEST_ASSERT_FALSE(is_opp_worsening(RFP_OPP_WORSENING_MARGIN, 0));
+    TEST_ASSERT_FALSE(is_opp_worsening(5000, -INF));
+}
+
+void test_opp_can_win_material() {
+    board_t board;
+    /* Quiet start: nothing attacked. */
+    parse_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", &board);
+    TEST_ASSERT_FALSE(opp_can_win_material(&board));
+    /* A black pawn attacks the white knight on d4. */
+    parse_fen("4k3/8/8/4p3/3N4/8/8/4K3 w - - 0 1", &board);
+    TEST_ASSERT_TRUE(opp_can_win_material(&board));
+    /* A black knight attacks the white rook on d1; a pawn attacking only a pawn doesn't count. */
+    parse_fen("4k3/8/8/8/8/4n3/3P4/3RK3 w - - 0 1", &board);
+    TEST_ASSERT_TRUE(opp_can_win_material(&board));
+    parse_fen("4k3/8/8/8/8/4p3/3P4/4K3 w - - 0 1", &board);
+    TEST_ASSERT_FALSE(opp_can_win_material(&board));
+    /* A black rook attacks the white queen along the file; blocked, it doesn't. */
+    parse_fen("3rk3/8/8/8/8/8/8/3QK3 w - - 0 1", &board);
+    TEST_ASSERT_TRUE(opp_can_win_material(&board));
+    parse_fen("3rk3/8/8/8/3P4/8/8/3QK3 w - - 0 1", &board);
+    TEST_ASSERT_FALSE(opp_can_win_material(&board));
+    /* Our own king doesn't block: the black rook attacks the white queen behind the white king. */
+    parse_fen("3rk3/8/8/8/8/3K4/8/3Q4 w - - 0 1", &board);
+    TEST_ASSERT_TRUE(opp_can_win_material(&board));
+    /* From black's side: a white bishop attacks the black rook. */
+    parse_fen("r3k3/8/8/8/8/8/6B1/4K3 b - - 0 1", &board);
+    TEST_ASSERT_TRUE(opp_can_win_material(&board));
 }
 
 void test_improving() {
@@ -661,73 +963,9 @@ void test_improving() {
     TEST_ASSERT_TRUE(is_improving(-500, -INF, -INF));
 }
 
-void test_futility_guards() {
-    /* Eval 400 below alpha 0 at depth 2: -400 + FUTILITY_BASE + 2 * FUTILITY_MARGIN <= 0. */
-    TEST_ASSERT_TRUE(is_futile(2, -400, 0, false, false));
-    TEST_ASSERT_FALSE(is_futile(2, -(FUTILITY_BASE + 2 * FUTILITY_MARGIN) + 1, 0, false, false));
-    TEST_ASSERT_TRUE(is_futile(2, -(FUTILITY_BASE + 2 * FUTILITY_MARGIN), 0, false, false));
-    /* Up to FUTILITY_MAX_DEPTH. */
-    TEST_ASSERT_TRUE(is_futile(FUTILITY_MAX_DEPTH, -5000, 0, false, false));
-    /* Too deep, in check, PV node, mate bound. */
-    TEST_ASSERT_FALSE(is_futile(FUTILITY_MAX_DEPTH + 1, -5000, 0, false, false));
-    TEST_ASSERT_FALSE(is_futile(2, -400, 0, true, false));
-    TEST_ASSERT_FALSE(is_futile(2, -400, 0, false, true));
-    TEST_ASSERT_FALSE(is_futile(2, -MATE_VALUE, -MATE_VALUE + 10, false, false));
-}
 
-void test_late_move_pruning_guards() {
-    /* Depth 2: pruned from the 3 + 4 = 7th move searched. */
-    TEST_ASSERT_FALSE(can_late_move_prune(2, LMP_BASE + 3, 0, false, false, true));
-    TEST_ASSERT_TRUE(can_late_move_prune(2, LMP_BASE + 4, 0, false, false, true));
-    TEST_ASSERT_TRUE(can_late_move_prune(1, LMP_BASE + 1, 0, false, false, true));
-    /* Too deep, in check, PV node, mate bound. */
-    TEST_ASSERT_FALSE(can_late_move_prune(LMP_MAX_DEPTH + 1, 200, 0, false, false, true));
-    TEST_ASSERT_FALSE(can_late_move_prune(2, 50, 0, true, false, true));
-    TEST_ASSERT_FALSE(can_late_move_prune(2, 50, 0, false, true, true));
-    TEST_ASSERT_FALSE(can_late_move_prune(2, 50, -MATE_VALUE + 10, false, false, true));
-    /* Never before the first move: base + depth^2 >= 1. */
-    TEST_ASSERT_FALSE(can_late_move_prune(0, 0, 0, false, false, true));
-    /* Not improving: LMP_NOT_IMPROVING_PCT of the limit, rounded up. */
-    for (int depth = 1; depth <= LMP_MAX_DEPTH; depth++) {
-        const int limit = LMP_BASE + depth * depth;
-        const int reduced = (limit * LMP_NOT_IMPROVING_PCT + 99) / 100;
-        TEST_ASSERT_TRUE(reduced >= 1 && reduced <= limit);
-        TEST_ASSERT_FALSE(can_late_move_prune(depth, reduced - 1, 0, false, false, false));
-        TEST_ASSERT_TRUE(can_late_move_prune(depth, reduced, 0, false, false, false));
-    }
-}
 
-void test_see_pruning_guards() {
-    TEST_ASSERT_TRUE(can_see_prune(SEE_PRUNE_MAX_DEPTH, 1, 0, false, false));
-    /* Too deep, in check, PV node, mate bound, before the first move. */
-    TEST_ASSERT_FALSE(can_see_prune(SEE_PRUNE_MAX_DEPTH + 1, 1, 0, false, false));
-    TEST_ASSERT_FALSE(can_see_prune(2, 1, 0, true, false));
-    TEST_ASSERT_FALSE(can_see_prune(2, 1, 0, false, true));
-    TEST_ASSERT_FALSE(can_see_prune(2, 1, -MATE_VALUE + 10, false, false));
-    TEST_ASSERT_FALSE(can_see_prune(2, 0, 0, false, false));
 
-    TEST_ASSERT_EQUAL_INT(-3 * SEE_QUIET_MARGIN, see_prune_threshold(3, true));
-    TEST_ASSERT_EQUAL_INT(-9 * SEE_CAPTURE_MARGIN, see_prune_threshold(3, false));
-}
-
-void test_see_pruning_thresholds() {
-    board_t board;
-    search_state_t search_state;
-    limits_t limits;
-
-    /* 1.e4 d5: Qg4 hangs the queen to ...Bxg4, Nf3 is safe. */
-    setup_position("rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 2", &board, &search_state, &limits, 1);
-    TEST_ASSERT_TRUE(see(&board, parse_move("d1g4", &board)) < see_prune_threshold(SEE_PRUNE_MAX_DEPTH, true));
-    TEST_ASSERT_FALSE(see(&board, parse_move("g1f3", &board)) < see_prune_threshold(1, true));
-
-    /* 1.e4 e5 2.Qh5 Nc6: Qxf7+ Kxf7 loses 800, pruned at depth 2 but not at depth 7, where the
-     * threshold (-980) allows for a sacrifice. */
-    setup_position("r1bqkbnr/pppp1ppp/2n5/4p2Q/4P3/8/PPPP1PPP/RNB1KBNR w KQkq - 2 3", &board, &search_state, &limits, 1);
-    const int qxf7 = see(&board, parse_move("h5f7", &board));
-    TEST_ASSERT_EQUAL_INT(-800, qxf7);
-    TEST_ASSERT_TRUE(qxf7 < see_prune_threshold(2, false));
-    TEST_ASSERT_FALSE(qxf7 < see_prune_threshold(7, false));
-}
 
 void test_quiescence_searches_promotion_with_negative_history() {
     board_t board;
@@ -739,64 +977,14 @@ void test_quiescence_searches_promotion_with_negative_history() {
      * searches it (it never sorts among the losing captures, which end the qsearch). */
     setup_position("8/P7/8/8/8/8/k7/7K w - - 0 1", &board, &search_state, &limits, 1);
     const move_t promotion = parse_move("a7a8q", &board);
-    for (int i = 0; i < 100; i++) penalise_history(&search_state, promotion, 20);
-    TEST_ASSERT_TRUE(search_state.history_moves[P][a8] < 0);
+    set_quiet_history(&search_state, &board, promotion, -16384);
     TEST_ASSERT_EQUAL_INT(QUEEN_PROMOTION_SCORE, score_move(promotion, 0, &board, &search_state));
 
     const int stand_pat = evaluation(&board, &search_state.nnue);
     TEST_ASSERT_TRUE(quiescence(-INF, INF, &board, &search_state, &limits) > stand_pat + 500);
 }
 
-void test_lmr_reduction() {
-    /* No reduction for the first moves or shallow depths. */
-    TEST_ASSERT_EQUAL_INT(0, lmr_reduction(1, 10, false, 0, false, true));
-    TEST_ASSERT_EQUAL_INT(0, lmr_reduction(3, 1, false, 0, false, true));
 
-    /* Grows with depth and with the move number, never decreasing. */
-    for (int depth = 2; depth < 40; depth++) {
-        for (int moves = 1; moves < 60; moves++) {
-            int r = lmr_reduction(depth, moves, false, 0, false, true);
-            TEST_ASSERT_TRUE(r >= lmr_reduction(depth - 1, moves, false, 0, false, true));
-            TEST_ASSERT_TRUE(r >= lmr_reduction(depth, moves - 1, false, 0, false, true));
-            /* At least one ply is left to search. */
-            TEST_ASSERT_TRUE(depth - 1 - r >= 1);
-            /* PV nodes are reduced less, by one ply. */
-            int pv = lmr_reduction(depth, moves, true, 0, false, true);
-            TEST_ASSERT_TRUE(pv == r || pv == r - 1);
-        }
-    }
-
-    /* A deep late move is reduced by more than the old flat 1. */
-    TEST_ASSERT_TRUE(lmr_reduction(12, 20, false, 0, false, true) >= 2);
-
-    /* Moves past the end of the table use the last column. */
-    TEST_ASSERT_EQUAL_INT(lmr_reduction(20, LMR_TABLE_SIZE - 1, false, 0, false, true), lmr_reduction(20, 200, false, 0, false, true));
-
-    /* History: a ply less per LMR_HISTORY_DIVISOR of a good score, a ply more per one of a bad score. */
-    const int r = lmr_reduction(12, 20, false, 0, false, true);
-    TEST_ASSERT_EQUAL_INT(r, lmr_reduction(12, 20, false, LMR_HISTORY_DIVISOR - 1, false, true));
-    TEST_ASSERT_EQUAL_INT(r - 1, lmr_reduction(12, 20, false, LMR_HISTORY_DIVISOR, false, true));
-    TEST_ASSERT_EQUAL_INT(r + 1, lmr_reduction(12, 20, false, -LMR_HISTORY_DIVISOR, false, true));
-    /* Still within [0, depth - 2] at the history bounds. */
-    TEST_ASSERT_EQUAL_INT(0, lmr_reduction(12, 20, false, HISTORY_MAX, false, true));
-    TEST_ASSERT_EQUAL_INT(10, lmr_reduction(12, 20, false, -HISTORY_MAX, false, true));
-}
-
-void test_lmr_cut_node_and_improving() {
-    const int r = lmr_reduction(12, 20, false, 0, false, true);
-    /* LMR_CUT_NODE plies more at a cut node, LMR_NOT_IMPROVING more when not improving, both added. */
-    TEST_ASSERT_EQUAL_INT(r + LMR_CUT_NODE, lmr_reduction(12, 20, false, 0, true, true));
-    TEST_ASSERT_EQUAL_INT(r + LMR_NOT_IMPROVING, lmr_reduction(12, 20, false, 0, false, false));
-    TEST_ASSERT_EQUAL_INT(r + LMR_CUT_NODE + LMR_NOT_IMPROVING, lmr_reduction(12, 20, false, 0, true, false));
-    /* Still clamped: at least one ply is left to search, and never negative. */
-    for (int depth = 2; depth < 40; depth++) {
-        for (int moves = 1; moves < 60; moves++) {
-            const int most = lmr_reduction(depth, moves, false, -HISTORY_MAX, true, false);
-            TEST_ASSERT_TRUE(depth - 1 - most >= 1);
-            TEST_ASSERT_TRUE(lmr_reduction(depth, moves, true, HISTORY_MAX, false, true) >= 0);
-        }
-    }
-}
 
 void test_iir_reduction() {
     const move_t tt_move = encode_move(e2, e4, P, 0, 0, 1, 0, 0, 0);
@@ -920,163 +1108,12 @@ void test_pv_followed_only_on_pv_path() {
     TEST_ASSERT_EQUAL_UINT64(0, search_state.pv_nodes);
 }
 
-void test_store_killer() {
-    search_state_t search_state;
-    init_search_state(&search_state);
-    search_state.ply = 3;
-    const move_t first = encode_move(g1, f3, N, 0, 0, 0, 0, 0, 0);
-    const move_t second = encode_move(b1, c3, N, 0, 0, 0, 0, 0, 0);
 
-    /* The newest killer first, the previous one second... */
-    store_killer(&search_state, first);
-    store_killer(&search_state, second);
-    TEST_ASSERT_EQUAL_UINT32(second, search_state.killer_moves[0][3]);
-    TEST_ASSERT_EQUAL_UINT32(first, search_state.killer_moves[1][3]);
 
-    /* ...and other plies are untouched. */
-    TEST_ASSERT_EQUAL_UINT32(0, search_state.killer_moves[0][2]);
-}
 
-void test_killers_are_not_captures() {
-    board_t board;
-    search_state_t search_state;
-    limits_t limits;
 
-    /* A tactical middlegame: captures are ordered by MVV-LVA, never as killers. */
-    setup_position("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
-                   &board, &search_state, &limits, 6);
-    limits.quiet = true;
-    find_best_move(&board, &search_state, &limits);
-    for (int slot = 0; slot < 2; slot++) {
-        for (int ply = 0; ply < MAX_PLY; ply++) {
-            const move_t killer = search_state.killer_moves[slot][ply];
-            if (killer) TEST_ASSERT_FALSE(get_capture_flag(killer));
-        }
-    }
-}
 
-/* The continuation history entry of 'mv' after 'previous', 'back' plies before it (1, 2 or 4). */
-static int16_t* cont_entry(search_state_t* search_state, int back, move_t previous, move_t mv) {
-    const int i = back == 4 ? 2 : back - 1;
-    return &(*search_state->cont_history)[i][get_piece_moved(previous) * 64 + get_target_square(previous)]
-                                          [get_piece_moved(mv) * 64 + get_target_square(mv)];
-}
 
-void test_quiet_history_sums_continuation() {
-    board_t board;
-    search_state_t search_state;
-    limits_t limits;
-    setup_position("4k3/8/8/8/8/8/8/R3K2R w KQ - 0 1", &board, &search_state, &limits, 1);
-    const move_t mv = parse_move("a1a5", &board);
-    const move_t m1 = encode_move(e8, d8, k, 0, 0, 0, 0, 0, 0);  /* 1 ply back, the opponent's */
-    const move_t m2 = encode_move(h1, h3, R, 0, 0, 0, 0, 0, 0);  /* 2 plies back, ours */
-    const move_t m4 = encode_move(e1, f1, K, 0, 0, 0, 0, 0, 0);  /* 4 plies back */
-    search_state.history_moves[R][a5] = 100;
-
-    /* At the root there are no moves back: the history alone. */
-    TEST_ASSERT_EQUAL_INT(100, quiet_history(&search_state, mv));
-
-    /* Four plies in, with the moves 1, 2 and 4 plies back: the sum of all four. */
-    search_state.ply = 4;
-    search_state.path_moves[3] = m1;
-    search_state.path_moves[2] = m2;
-    search_state.path_moves[1] = encode_move(d8, e8, k, 0, 0, 0, 0, 0, 0); /* 3 plies back, not used */
-    search_state.path_moves[0] = m4;
-    *cont_entry(&search_state, 1, m1, mv) = 20;
-    *cont_entry(&search_state, 2, m2, mv) = -30;
-    *cont_entry(&search_state, 4, m4, mv) = 7;
-    TEST_ASSERT_EQUAL_INT(100 + 20 - 30 + 7, quiet_history(&search_state, mv));
-
-    /* A null move one ply back (0) has no entry: skipped. */
-    search_state.path_moves[3] = 0;
-    TEST_ASSERT_EQUAL_INT(100 - 30 + 7, quiet_history(&search_state, mv));
-
-    /* Ordered by the sum / QUIET_ORDER_DIVISOR, within the quiet band even at the extremes. */
-    search_state.path_moves[3] = m1;
-    search_state.history_moves[R][a5] = HISTORY_MAX;
-    *cont_entry(&search_state, 1, m1, mv) = HISTORY_MAX;
-    *cont_entry(&search_state, 2, m2, mv) = HISTORY_MAX;
-    *cont_entry(&search_state, 4, m4, mv) = HISTORY_MAX;
-    TEST_ASSERT_EQUAL_INT(4 * HISTORY_MAX / QUIET_ORDER_DIVISOR, score_move(mv, 0, &board, &search_state));
-    TEST_ASSERT_TRUE(score_move(mv, 0, &board, &search_state) < KILLER_2_SCORE);
-}
-
-void test_continuation_history_updates_and_isnt_aged() {
-    board_t board;
-    search_state_t search_state;
-    limits_t limits;
-    setup_position("4k3/8/8/8/8/8/8/R3K2R w KQ - 0 1", &board, &search_state, &limits, 1);
-    const move_t mv = parse_move("a1a5", &board);
-    const move_t m1 = encode_move(e8, d8, k, 0, 0, 0, 0, 0, 0);
-    const move_t m2 = encode_move(h1, h3, R, 0, 0, 0, 0, 0, 0);
-    const move_t m4 = encode_move(e1, f1, K, 0, 0, 0, 0, 0, 0);
-    search_state.ply = 4;
-    search_state.path_moves[3] = m1;
-    search_state.path_moves[2] = m2;
-    search_state.path_moves[0] = m4;
-
-    /* The bonus goes to the history and to each continuation entry, the same amount from 0. */
-    update_history(&search_state, mv, 5);
-    const int bonus = search_state.history_moves[R][a5];
-    TEST_ASSERT_TRUE(bonus > 0);
-    TEST_ASSERT_EQUAL_INT(bonus, *cont_entry(&search_state, 1, m1, mv));
-    TEST_ASSERT_EQUAL_INT(bonus, *cont_entry(&search_state, 2, m2, mv));
-    TEST_ASSERT_EQUAL_INT(bonus, *cont_entry(&search_state, 4, m4, mv));
-    /* The malus takes it back down. */
-    penalise_history(&search_state, mv, 5);
-    TEST_ASSERT_TRUE(*cont_entry(&search_state, 1, m1, mv) < bonus);
-
-    /* Not after a null move: no entry is written for it. */
-    const move_t other = parse_move("a1a3", &board);
-    search_state.path_moves[3] = 0;
-    update_history(&search_state, other, 5);
-    TEST_ASSERT_EQUAL_INT(0, *cont_entry(&search_state, 1, m1, other));
-    TEST_ASSERT_TRUE(*cont_entry(&search_state, 2, m2, other) > 0);
-
-    /* Before the next search the history is halved, the continuation history isn't. */
-    *cont_entry(&search_state, 1, m1, mv) = 1000;
-    search_state.history_moves[R][a5] = 1000;
-    clear_pv_table(&search_state);
-    TEST_ASSERT_EQUAL_INT(500, search_state.history_moves[R][a5]);
-    TEST_ASSERT_EQUAL_INT(1000, *cont_entry(&search_state, 1, m1, mv));
-
-    /* A new game clears it. */
-    init_search_state(&search_state);
-    TEST_ASSERT_EQUAL_INT(0, *cont_entry(&search_state, 1, m1, mv));
-}
-
-void test_history_pruning_guards() {
-    /* Below -HIST_PRUNE_MARGIN * depth at depth <= HIST_PRUNE_MAX_DEPTH: pruned. */
-    TEST_ASSERT_TRUE(can_history_prune(2, -2 * HIST_PRUNE_MARGIN - 1, 3, 0, false, false, false));
-    TEST_ASSERT_FALSE(can_history_prune(2, -2 * HIST_PRUNE_MARGIN, 3, 0, false, false, false));
-    TEST_ASSERT_FALSE(can_history_prune(HIST_PRUNE_MAX_DEPTH + 1, -1000000, 3, 0, false, false, false));
-    /* Never the first move, in check, a PV node, a killer, or near a mate score. */
-    TEST_ASSERT_FALSE(can_history_prune(2, -1000000, 0, 0, false, false, false));
-    TEST_ASSERT_FALSE(can_history_prune(2, -1000000, 3, 0, true, false, false));
-    TEST_ASSERT_FALSE(can_history_prune(2, -1000000, 3, 0, false, true, false));
-    TEST_ASSERT_FALSE(can_history_prune(2, -1000000, 3, 0, false, false, true));
-    TEST_ASSERT_FALSE(can_history_prune(2, -1000000, 3, -MATE_VALUE + 10, false, false, false));
-}
-
-void test_can_reduce() {
-    /* A late quiet move at depth is reduced. */
-    TEST_ASSERT_TRUE(can_reduce(LMR_MIN_DEPTH, LMR_MIN_MOVES, true, false, false, false, false));
-    /* Too early in the list, too shallow, not quiet, a check, in check, a killer: not reduced. */
-    TEST_ASSERT_FALSE(can_reduce(LMR_MIN_DEPTH, LMR_MIN_MOVES - 1, true, false, false, false, false));
-    TEST_ASSERT_FALSE(can_reduce(LMR_MIN_DEPTH - 1, LMR_MIN_MOVES, true, false, false, false, false));
-    TEST_ASSERT_FALSE(can_reduce(LMR_MIN_DEPTH, LMR_MIN_MOVES, false, false, false, false, false));
-    TEST_ASSERT_FALSE(can_reduce(LMR_MIN_DEPTH, LMR_MIN_MOVES, true, true, false, false, false));
-    TEST_ASSERT_FALSE(can_reduce(LMR_MIN_DEPTH, LMR_MIN_MOVES, true, false, true, false, false));
-    TEST_ASSERT_FALSE(can_reduce(LMR_MIN_DEPTH, LMR_MIN_MOVES, true, false, false, true, false));
-    /* A losing capture late in the list is reduced (a killer flag doesn't matter for it), unless it's
-     * too early, too shallow, a check or made in check. */
-    TEST_ASSERT_TRUE(can_reduce(LMR_MIN_DEPTH, LMR_MIN_MOVES, false, false, false, false, true));
-    TEST_ASSERT_TRUE(can_reduce(LMR_MIN_DEPTH, LMR_MIN_MOVES, false, false, false, true, true));
-    TEST_ASSERT_FALSE(can_reduce(LMR_MIN_DEPTH, LMR_MIN_MOVES - 1, false, false, false, false, true));
-    TEST_ASSERT_FALSE(can_reduce(LMR_MIN_DEPTH - 1, LMR_MIN_MOVES, false, false, false, false, true));
-    TEST_ASSERT_FALSE(can_reduce(LMR_MIN_DEPTH, LMR_MIN_MOVES, false, true, false, false, true));
-    TEST_ASSERT_FALSE(can_reduce(LMR_MIN_DEPTH, LMR_MIN_MOVES, false, false, true, false, true));
-}
 
 void test_pv_is_legal() {
     board_t board;
@@ -1132,30 +1169,52 @@ void test_quiescence_stand_pat() {
     search_state_t search_state;
     limits_t limits;
 
-    /* No captures, the static eval whatever the window (fail-soft: a stand pat above beta returns
-     * the eval, not beta). */
+    /* No captures: the static eval inside the window; at or above beta the eval moved 519/1024 of the way
+     * to beta (fail-soft, but damped). */
     setup_position("4k3/8/8/8/8/8/4P3/4K3 w - - 0 1", &board, &search_state, &limits, 1);
     const int eval = evaluation(&board, &search_state.nnue);
-    TEST_ASSERT_EQUAL_INT(eval, quiescence(eval - 11, eval - 10, &board, &search_state, &limits));
     TEST_ASSERT_EQUAL_INT(eval, quiescence(-INF, INF, &board, &search_state, &limits));
+    const int beta = eval - 100;
+    TEST_ASSERT_EQUAL_INT((eval * (1024 - QS_STAND_PAT_BLEND) + beta * QS_STAND_PAT_BLEND) / 1024,
+                          quiescence(beta - 1, beta, &board, &search_state, &limits));
 }
 
-void test_quiescence_delta_pruning() {
+void test_quiescence_futility() {
     board_t board;
     search_state_t search_state;
     limits_t limits;
 
-    /* exd5 wins a pawn. With alpha just out of reach of eval + pawn + margin it isn't searched
-     * (only the qsearch node is counted), a point lower and it is. */
-    setup_position("4k3/8/8/3p4/4P3/8/8/4K3 w - - 0 1", &board, &search_state, &limits, 1);
+    /* Nxd5 exd5 trades evenly (SEE 0, not >= 1): skipped when the stand pat plus QS_FUTILITY_MARGIN is at
+     * or below alpha (only the qsearch node is counted), searched a point lower. */
+    setup_position("4k3/8/4p3/3n4/8/4N3/8/4K3 w - - 0 1", &board, &search_state, &limits, 1);
     const int eval = evaluation(&board, &search_state.nnue);
-    const int reach = eval + see_values[P] + DELTA_MARGIN;
+    const int reach = eval + QS_FUTILITY_MARGIN;
     search_state.nodes = 0;
     quiescence(reach, reach + 1, &board, &search_state, &limits);
     TEST_ASSERT_EQUAL_UINT64(1, search_state.nodes);
     search_state.nodes = 0;
     quiescence(reach - 1, reach, &board, &search_state, &limits);
     TEST_ASSERT_TRUE(search_state.nodes > 1);
+
+    /* Nxd5 winning a pawn (SEE >= 1) is searched however far alpha is. */
+    setup_position("4k3/8/8/3p4/8/4N3/8/4K3 w - - 0 1", &board, &search_state, &limits, 1);
+    const int eval2 = evaluation(&board, &search_state.nnue);
+    search_state.nodes = 0;
+    quiescence(eval2 + 500, eval2 + 501, &board, &search_state, &limits);
+    TEST_ASSERT_TRUE(search_state.nodes > 1);
+}
+
+void test_quiescence_mated_evasion() {
+    /* In check, the first evasion (a capture) is mated by Qxh7 or Rxe8, but the king has a move that isn't. */
+    const char* fens[] = { "r4rk1/1b2bppB/p3pn2/qp1p2N1/P1nP1P2/2P1P3/2Q3PP/RNB1R1K1 b - - 0 1",
+                           "3rR1k1/p2P2pp/pbR5/5N2/6P1/6K1/3r4/8 b - - 8 1" };
+    for (int i = 0; i < 2; i++) {
+        board_t board;
+        search_state_t search_state;
+        limits_t limits;
+        setup_position(fens[i], &board, &search_state, &limits, 1);
+        TEST_ASSERT_GREATER_THAN_INT(-TB_WIN_MIN, quiescence(-INF, INF, &board, &search_state, &limits));
+    }
 }
 
 void test_quiescence_in_check() {
@@ -1207,20 +1266,47 @@ void test_smp_helpers_grow_and_shrink() {
     }
 }
 
+void test_search_moves_restrict_root() {
+    board_t board;
+    search_state_t search_state;
+    limits_t limits;
+    const char* fen = "4kr2/8/8/3q4/8/8/3R4/4K3 w - - 0 1";
+
+    /* Rxd5 wins the queen, the search plays it when it may. */
+    setup_position(fen, &board, &search_state, &limits, 6);
+    limits.quiet = true;
+    parse_search_moves("go depth 6", &board, &limits);
+    TEST_ASSERT_EQUAL_INT(0, limits.search_move_count);
+    TEST_ASSERT_EQUAL_UINT32(parse_move("d2d5", &board), find_best_move(&board, &search_state, &limits));
+
+    /* With 'searchmoves' it plays one of those. Ke1-f1 is illegal (the f8 rook) and dropped, and the list ends
+     * at the next 'go' parameter. */
+    setup_position(fen, &board, &search_state, &limits, 6);
+    limits.quiet = true;
+    parse_search_moves("go searchmoves e1f1 e1e2 e1d1 depth 6", &board, &limits);
+    TEST_ASSERT_EQUAL_INT(2, limits.search_move_count);
+    const move_t mv = find_best_move(&board, &search_state, &limits);
+    TEST_ASSERT_TRUE(mv == parse_move("e1e2", &board) || mv == parse_move("e1d1", &board));
+}
+
 void test_node_limit_stops_search() {
     board_t board;
     search_state_t search_state;
     limits_t limits;
 
-    /* 'go nodes 5000': stopped at the first check past the limit (every 2048 nodes). */
-    setup_position("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
-                   &board, &search_state, &limits, MAX_SEARCH_DEPTH);
-    limits.nodes = 5000;
-    limits.quiet = true;
-    const move_t mv = find_best_move(&board, &search_state, &limits);
-    TEST_ASSERT_TRUE(limits.stop_search_flag);
-    TEST_ASSERT_TRUE(search_state.nodes >= 5000 && search_state.nodes < 5000 + 2048 + MAX_PLY);
-    TEST_ASSERT_TRUE(make_move(&board, mv));
+    /* 'go nodes': stopped at the node that reaches the limit, whether or not it's a multiple of 2048 (the
+     * batch check), so a budget below 2048 isn't overshot. */
+    const uint64_t budgets[] = { 1000, 5000 };
+    for (int i = 0; i < 2; i++) {
+        setup_position("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+                       &board, &search_state, &limits, MAX_SEARCH_DEPTH);
+        limits.nodes = budgets[i];
+        limits.quiet = true;
+        const move_t mv = find_best_move(&board, &search_state, &limits);
+        TEST_ASSERT_TRUE(limits.stop_search_flag);
+        TEST_ASSERT_TRUE(search_state.nodes >= budgets[i] && search_state.nodes < budgets[i] + MAX_PLY);
+        TEST_ASSERT_TRUE(make_move(&board, mv));
+    }
 }
 
 void test_tt_lookup() {
@@ -1251,40 +1337,48 @@ void test_tt_lookup() {
 }
 
 void test_singular_extension_conditions() {
-    const move_t mv = encode_move(g1, f3, N, 0, 0, 0, 0, 0, 0);
-    TEST_ASSERT_TRUE(can_singular_extend(8, 3, 10, mv, 6, tt_beta, 50));
-    TEST_ASSERT_TRUE(can_singular_extend(8, 3, 10, mv, 8 - SE_TT_DEPTH_MARGIN, tt_exact, 50));
+    /* From depth 3, a lower-bound or exact entry at most 3 plies shallower, not a mate score. */
+    TEST_ASSERT_TRUE(can_singular_extend(8, 6, tt_beta, 50));
+    TEST_ASSERT_TRUE(can_singular_extend(8, 8 - SE_TT_DEPTH_MARGIN, tt_exact, 50));
+    TEST_ASSERT_TRUE(can_singular_extend(SE_MIN_DEPTH, SE_MIN_DEPTH, tt_beta, 50));
+    TEST_ASSERT_FALSE(can_singular_extend(SE_MIN_DEPTH - 1, 6, tt_beta, 50));
+    TEST_ASSERT_FALSE(can_singular_extend(8, 8 - SE_TT_DEPTH_MARGIN - 1, tt_beta, 50)); /* entry too shallow */
+    TEST_ASSERT_FALSE(can_singular_extend(8, 6, tt_alpha, 50));                         /* only an upper bound */
+    TEST_ASSERT_FALSE(can_singular_extend(8, 6, tt_none, 50));                          /* the eval only */
+    TEST_ASSERT_FALSE(can_singular_extend(8, 6, tt_beta, MATE_VALUE - 10));
 
-    TEST_ASSERT_FALSE(can_singular_extend(8, 0, 10, mv, 6, tt_beta, 50));       /* the root */
-    TEST_ASSERT_FALSE(can_singular_extend(8, 20, 10, mv, 6, tt_beta, 50));      /* ply >= 2 * root depth */
-    TEST_ASSERT_FALSE(can_singular_extend(SE_MIN_DEPTH - 1, 3, 10, mv, 6, tt_beta, 50));
-    TEST_ASSERT_FALSE(can_singular_extend(8, 3, 10, 0, 6, tt_beta, 50));        /* no TT move */
-    TEST_ASSERT_FALSE(can_singular_extend(8, 3, 10, mv, 4, tt_beta, 50));       /* entry too shallow */
-    TEST_ASSERT_FALSE(can_singular_extend(8, 3, 10, mv, 6, tt_alpha, 50));      /* only an upper bound */
-    TEST_ASSERT_FALSE(can_singular_extend(8, 3, 10, mv, 6, tt_beta, MATE_VALUE - 10));
-
-    TEST_ASSERT_EQUAL_INT(50 - SE_MARGIN * 8, singular_beta(50, 8));
+    /* The margin: depth units for a bound, (depth * 48 + 127) / 128 for an exact entry: 10 and 4 at depth 10. */
+    TEST_ASSERT_EQUAL_INT(10, singular_margin_ref(10, false));
+    TEST_ASSERT_EQUAL_INT(4, singular_margin_ref(10, true));
+    /* s_beta: 10 units are 6.0 cp, 100 - 6 = 94; 4 units are 2.4 cp, and score < 97.6 is score < 98. */
+    TEST_ASSERT_EQUAL_INT(94, singular_beta(100, 10));
+    TEST_ASSERT_EQUAL_INT(98, singular_beta(100, 4));
+    /* The search depth: max(1, (59 * depth - 215) / 128). */
+    TEST_ASSERT_EQUAL_INT(1, singular_depth(3));
+    TEST_ASSERT_EQUAL_INT(2, singular_depth(8));
+    TEST_ASSERT_EQUAL_INT(3, singular_depth(12));
+    TEST_ASSERT_EQUAL_INT(7, singular_depth(20));
 }
 
 void test_singular_result() {
-    /* TT score 100 at depth 8, so s_beta = 84. */
-    const int s_beta = singular_beta(100, 8);
-
-    /* Every other move below s_beta: singular, at PV and non-PV nodes alike. */
-    TEST_ASSERT_EQUAL_INT(singular_extend, singular_result(s_beta - 1, s_beta, 100, 50, false));
-    TEST_ASSERT_EQUAL_INT(singular_extend, singular_result(s_beta - 1, s_beta, 100, 50, true));
-
-    /* Another move reached s_beta: never anything at a PV node. */
-    TEST_ASSERT_EQUAL_INT(singular_none, singular_result(s_beta, s_beta, 100, 50, true));
-    TEST_ASSERT_EQUAL_INT(singular_none, singular_result(s_beta, s_beta, 100, 90, true));
-
-    /* Outside the PV: s_beta >= beta, another move beats beta, multi-cut. */
-    TEST_ASSERT_EQUAL_INT(singular_multi_cut, singular_result(s_beta, s_beta, 100, 84, false));
-    /* s_beta < beta but the TT move's stored score is at or above beta: the TT move a ply shallower. */
-    TEST_ASSERT_EQUAL_INT(singular_reduce, singular_result(s_beta, s_beta, 100, 90, false));
-    TEST_ASSERT_EQUAL_INT(singular_reduce, singular_result(s_beta, s_beta, 100, 100, false));
-    /* ...and below beta: nothing, the TT move isn't reduced on a score that doesn't beat beta. */
-    TEST_ASSERT_EQUAL_INT(singular_none, singular_result(s_beta, s_beta, 100, 101, false));
+    /* TT score 100, margin 10 units (6.0 cp): s_beta 94, in tenths 940; +2 below 940 - 84, +3 below 940 - 306. */
+    TEST_ASSERT_EQUAL_INT(1, singular_extension(93, 100, 10, 0, 50, false, false, true));
+    TEST_ASSERT_EQUAL_INT(1, singular_extension(86, 100, 10, 0, 50, false, false, true)); /* 860 > 856 */
+    TEST_ASSERT_EQUAL_INT(2, singular_extension(85, 100, 10, 0, 50, false, false, true)); /* 850 < 856 */
+    TEST_ASSERT_EQUAL_INT(2, singular_extension(64, 100, 10, 0, 50, false, false, true)); /* 640 > 634 */
+    TEST_ASSERT_EQUAL_INT(3, singular_extension(63, 100, 10, 0, 50, false, false, true)); /* 630 < 634 */
+    /* At PV nodes both thresholds are SE_PV_BONUS (153.6 cp) further. */
+    TEST_ASSERT_EQUAL_INT(1, singular_extension(63, 100, 10, 0, 50, true, false, true));
+    TEST_ASSERT_EQUAL_INT(2, singular_extension(-70, 100, 10, 0, 50, true, false, true)); /* -700 < -680 */
+    /* Past ply 2 * root depth, singular but not extended. */
+    TEST_ASSERT_EQUAL_INT(0, singular_extension(63, 100, 10, 0, 50, false, false, false));
+    /* Not singular (score 94 reaches s_beta): the TT score at or above beta, -2 at PV nodes, -3 outside. */
+    TEST_ASSERT_EQUAL_INT(-3, singular_extension(94, 100, 10, 0, 90, false, false, true));
+    TEST_ASSERT_EQUAL_INT(-2, singular_extension(94, 100, 10, 0, 90, true, false, true));
+    /* Below beta: -2 at a cut node; otherwise -1 if the TT score is at or below alpha, else 0. */
+    TEST_ASSERT_EQUAL_INT(-2, singular_extension(94, 100, 10, 0, 150, false, true, true));
+    TEST_ASSERT_EQUAL_INT(-1, singular_extension(94, 100, 10, 100, 150, false, false, true));
+    TEST_ASSERT_EQUAL_INT(0, singular_extension(94, 100, 10, 50, 150, false, false, true));
 }
 
 void test_excluded_move_search() {
@@ -1317,15 +1411,48 @@ void test_excluded_move_search() {
     TEST_ASSERT_EQUAL_INT(0, negamax(-50, -49, 4, &board, &search_state, &limits));
 }
 
+void test_probcut_conditions() {
+    /* The bound: beta plus the margin, less when improving. */
+    TEST_ASSERT_EQUAL_INT(30 + PROBCUT_MARGIN, probcut_beta(30, false));
+    TEST_ASSERT_EQUAL_INT(30 + PROBCUT_MARGIN - PROBCUT_IMPROVING, probcut_beta(30, true));
+    TEST_ASSERT_TRUE(PROBCUT_IMPROVING < PROBCUT_MARGIN);
+    /* The reduced search has a depth. */
+    TEST_ASSERT_TRUE(PROBCUT_MIN_DEPTH > PROBCUT_REDUCTION);
+
+    const int d = PROBCUT_MIN_DEPTH;
+    const int pc_beta = probcut_beta(0, false);
+    /* From the minimum depth, at a node that isn't the root, a PV node or in check, without a TT entry. */
+    TEST_ASSERT_TRUE(can_probcut(d, 1, 0, false, false, false, 0, tt_none, 0, pc_beta));
+    TEST_ASSERT_FALSE(can_probcut(d - 1, 1, 0, false, false, false, 0, tt_none, 0, pc_beta));
+    TEST_ASSERT_FALSE(can_probcut(d, 0, 0, false, false, false, 0, tt_none, 0, pc_beta));
+    TEST_ASSERT_FALSE(can_probcut(d, 1, 0, true, false, false, 0, tt_none, 0, pc_beta));
+    TEST_ASSERT_FALSE(can_probcut(d, 1, 0, false, true, false, 0, tt_none, 0, pc_beta));
+    /* Not when beta is a mate score. */
+    TEST_ASSERT_FALSE(can_probcut(d, 1, MATE_VALUE - 10, false, false, false, 0, tt_none, 0, MATE_VALUE));
+    TEST_ASSERT_FALSE(can_probcut(d, 1, -MATE_VALUE + 10, false, false, false, 0, tt_none, 0, pc_beta));
+
+    /* A cutoff is worth the reduced search plus the move made before it. */
+    const int saved = PROBCUT_TT_DEPTH(d);
+    TEST_ASSERT_EQUAL_INT(d - PROBCUT_REDUCTION + 1, saved);
+
+    /* A TT entry at least that deep with a score below the bound: the try would fail. */
+    TEST_ASSERT_FALSE(can_probcut(d, 1, 0, false, false, true, saved, tt_alpha, pc_beta - 1, pc_beta));
+    TEST_ASSERT_FALSE(can_probcut(d, 1, 0, false, false, true, d, tt_exact, pc_beta - 1, pc_beta));
+    /* A score at the bound, a shallower entry, or one holding only the eval doesn't stop it. */
+    TEST_ASSERT_TRUE(can_probcut(d, 1, 0, false, false, true, saved, tt_beta, pc_beta, pc_beta));
+    TEST_ASSERT_TRUE(can_probcut(d, 1, 0, false, false, true, saved - 1, tt_alpha, pc_beta - 1, pc_beta));
+    TEST_ASSERT_TRUE(can_probcut(d, 1, 0, false, false, true, saved, tt_none, 0, pc_beta));
+}
+
 void test_tunable_parameters() {
 #ifdef TIKI_TUNE
     /* A tuning build: the parameters are variables, set by name (any case) and kept in range. */
-    TEST_ASSERT_EQUAL_INT(47, tunable_count);
+    TEST_ASSERT_EQUAL_INT(118, tunable_count);
     const int saved = RFP_MARGIN;
     TEST_ASSERT_TRUE(set_tunable("rfp_margin", 10, 120));
     TEST_ASSERT_EQUAL_INT(120, RFP_MARGIN);
     TEST_ASSERT_TRUE(set_tunable("RFP_MARGIN", 10, 100000));
-    TEST_ASSERT_EQUAL_INT(200, RFP_MARGIN);
+    TEST_ASSERT_EQUAL_INT(150, RFP_MARGIN);
     TEST_ASSERT_TRUE(set_tunable("RFP_MARGIN", 10, saved));
     TEST_ASSERT_EQUAL_INT(saved, RFP_MARGIN);
     /* The whole name must match. */
@@ -1369,8 +1496,8 @@ void test_correction_history_learns_without_overshoot() {
     update_correction(&search_state, &board, CORR_DEPTH_MAX, 100);
     TEST_ASSERT_TRUE(shallow > 0);
     TEST_ASSERT_TRUE(eval_correction(&board, &search_state) > shallow);
-    /* At most half the error with the defaults. */
-    TEST_ASSERT_TRUE(eval_correction(&board, &search_state) <= 50);
+    /* 2 * CORR_DEPTH_MAX / CORR_RATE of the error (about half), rounding aside. */
+    TEST_ASSERT_TRUE(eval_correction(&board, &search_state) <= 100 * 2 * CORR_DEPTH_MAX / CORR_RATE + 1);
 
     /* However large the errors, within +-CORR_MAX. */
     for (int i = 0; i < 200; i++) update_correction(&search_state, &board, CORR_DEPTH_MAX, 10000);
@@ -1398,4 +1525,40 @@ void test_correction_history_keys() {
     TEST_ASSERT_EQUAL_INT(0, eval_correction(&other_side, &search_state));
     /* A bishop instead of the knight: white's piece entry differs, the pawns and black's are shared. */
     TEST_ASSERT_TRUE(eval_correction(&other_piece, &search_state) < eval_correction(&board, &search_state));
+}
+
+/* The Lazy SMP vote (vote_best_thread) on made-up thread results: moves 1, 2, 3 stand for real ones. */
+void test_vote_best_thread() {
+    /* No thread completed a depth; one that did is chosen. */
+    const thread_result_t none[2] = { { 0, 0, 0 }, { 0, 0, 0 } };
+    TEST_ASSERT_EQUAL_INT(-1, vote_best_thread(none, 2));
+    const thread_result_t only_helper[2] = { { 0, 0, 0 }, { 2, 10, 5 } };
+    TEST_ASSERT_EQUAL_INT(1, vote_best_thread(only_helper, 2));
+
+    /* Two deeper, better scored helpers outvote the main thread and its agreeing helper. */
+    const thread_result_t outvoted[4] = { { 1, 30, 14 }, { 2, 45, 15 }, { 1, 28, 14 }, { 2, 40, 15 } };
+    TEST_ASSERT_EQUAL_INT(1, vote_best_thread(outvoted, 4));
+    /* The same scores at the same depth: the main thread's move has more votes. */
+    const thread_result_t agreed[4] = { { 1, 30, 14 }, { 2, 32, 14 }, { 1, 30, 14 }, { 1, 30, 14 } };
+    TEST_ASSERT_EQUAL_INT(0, vote_best_thread(agreed, 4));
+    /* A tie in votes and weight keeps the main thread's move. */
+    const thread_result_t tie[2] = { { 1, 20, 10 }, { 2, 20, 10 } };
+    TEST_ASSERT_EQUAL_INT(0, vote_best_thread(tie, 2));
+    /* On a tie in votes, the thread with the higher weight: move 2's single deeper vote beats it. */
+    const thread_result_t tie_votes[3] = { { 1, 0, 10 }, { 1, 0, 10 }, { 2, 0, 20 } };
+    TEST_ASSERT_EQUAL_INT(2, vote_best_thread(tie_votes, 3));
+
+    /* A win beats any number of votes, the fastest win among them. */
+    const thread_result_t win[4] = { { 1, 50, 20 }, { 1, 50, 20 }, { 2, MATE_VALUE - 9, 12 }, { 3, MATE_VALUE - 5, 10 } };
+    TEST_ASSERT_EQUAL_INT(3, vote_best_thread(win, 4));
+    /* A thread that sees itself lost isn't chosen over one that doesn't, however it votes... */
+    const thread_result_t lost_helper[3] = { { 1, 0, 10 }, { 2, -(MATE_VALUE - 7), 30 }, { 2, -(MATE_VALUE - 7), 30 } };
+    TEST_ASSERT_EQUAL_INT(0, vote_best_thread(lost_helper, 3));
+    /* ...a lost main thread gives way to one that isn't... */
+    const thread_result_t lost_main[2] = { { 1, -(MATE_VALUE - 7), 30 }, { 2, -40, 10 } };
+    TEST_ASSERT_EQUAL_INT(1, vote_best_thread(lost_main, 2));
+    /* ...and when every thread is lost, the slowest loss. */
+    const thread_result_t all_lost[3] = { { 1, -(MATE_VALUE - 5), 10 }, { 2, -(MATE_VALUE - 11), 12 },
+                                          { 3, -(MATE_VALUE - 9), 12 } };
+    TEST_ASSERT_EQUAL_INT(1, vote_best_thread(all_lost, 3));
 }

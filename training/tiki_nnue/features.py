@@ -9,6 +9,7 @@ PIECE_KINDS = 11
 PIECE_SQUARES = PIECE_KINDS * 64            # 704
 INPUTS = KING_BUCKETS * PIECE_SQUARES       # 22528
 MAX_ACTIVE = 32
+SCALE = 400                                 # Network output to centipawns, also the scale of the score -> win probability sigmoid.
 PIECE_BUCKETS = 8                           # By the number of pieces (piece_bucket).
 OUTPUT_BUCKETS = PIECE_BUCKETS * 4          # x which sides have a queen (output_bucket): 32 layer stacks.
 OWN_QUEEN_KIND, THEIR_QUEEN_KIND = 8, 9     # Feature kinds (feature_index) of the perspective's queens and the other side's.

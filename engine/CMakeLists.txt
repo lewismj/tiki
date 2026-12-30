@@ -164,6 +164,14 @@ if (TIKI_SEARCH_STATS)
     add_compile_definitions(TIKI_SEARCH_STATS)
 endif()
 
+# Search verification build ('tiki verify', core/src/verify.h): plain alpha-beta comparison, mirror and
+# repeat checks, and every selective decision of the search checked on a sample. Slower, not for play.
+option(TIKI_VERIFY "Build the search verification hooks and 'tiki verify'" OFF)
+if (TIKI_VERIFY)
+    message(STATUS "TIKI_VERIFY: ON")
+    add_compile_definitions(TIKI_VERIFY)
+endif ()
+
 # SPSA tuning build (OpenBench): the parameters in core/src/tune.h become variables with UCI options
 # of their names, and 'tiki tune' prints OpenBench's SPSA input. Off normally, they stay constants.
 option(TIKI_TUNE "Expose the tunable search parameters as UCI options, for SPSA" OFF)
@@ -185,12 +193,16 @@ option(TIKI_STATIC "Link tiki statically" OFF)
 option(TIKI_EMBED_NETWORK "Build the newest network in models/ into the engine" OFF)
 set(TIKI_EMBED_NETWORK_FILE "" CACHE FILEPATH "Network to build in with TIKI_EMBED_NETWORK, empty for the newest in models/")
 
-# Only a network the engine can load is built in: its header's version must be NNUE_VERSION (nnue.h).
+# Only a network the engine can load is built in: its header's version must be NNUE_VERSION or NNUE_THREAT_VERSION
+# (nnue.h, version 9 or the same with threat features).
 # Networks of an older format stay in models/ for older engines, and are passed over.
 file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/core/src/nnue/nnue.h" nnue_version_line REGEX "^#define NNUE_VERSION ")
 # Configure again when nnue.h changes (a new NNUE_VERSION), so the check below isn't left stale.
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/core/src/nnue/nnue.h")
 string(REGEX MATCH "[0-9]+" TIKI_NETWORK_VERSION "${nnue_version_line}")
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/core/src/nnue/nnue.h" nnue_threat_version_line
+     REGEX "^#define NNUE_THREAT_VERSION ")
+string(REGEX MATCH "[0-9]+" TIKI_THREAT_NETWORK_VERSION "${nnue_threat_version_line}")
 
 # The format version of the network at 'path' (uint32, little endian, after the 8 byte magic), or
 # "none" if it isn't a tiki network.
@@ -221,9 +233,10 @@ if (TIKI_EMBED_NETWORK)
             message(FATAL_ERROR "TIKI_EMBED_NETWORK: no network at '${TIKI_EMBED_NETWORK_FILE}'")
         endif()
         tiki_network_version("${TIKI_EMBEDDED_NETWORK}" version)
-        if (NOT version STREQUAL TIKI_NETWORK_VERSION)
+        if (NOT version STREQUAL TIKI_NETWORK_VERSION AND NOT version STREQUAL TIKI_THREAT_NETWORK_VERSION)
             message(FATAL_ERROR "TIKI_EMBED_NETWORK: ${TIKI_EMBEDDED_NETWORK} is network format version "
-                                "${version}, this engine reads version ${TIKI_NETWORK_VERSION}")
+                                "${version}, this engine reads versions ${TIKI_NETWORK_VERSION} and "
+                                "${TIKI_THREAT_NETWORK_VERSION}")
         endif()
     else()
         get_filename_component(models_dir "${CMAKE_CURRENT_SOURCE_DIR}/../models" ABSOLUTE)
@@ -233,7 +246,7 @@ if (TIKI_EMBED_NETWORK)
         set(skipped "")
         foreach (network IN LISTS TIKI_NETWORKS)
             tiki_network_version("${network}" version)
-            if (version STREQUAL TIKI_NETWORK_VERSION)
+            if (version STREQUAL TIKI_NETWORK_VERSION OR version STREQUAL TIKI_THREAT_NETWORK_VERSION)
                 set(TIKI_EMBEDDED_NETWORK "${network}")
                 break()
             endif()
@@ -244,7 +257,8 @@ if (TIKI_EMBED_NETWORK)
             message(STATUS "TIKI_EMBED_NETWORK: passed over networks of another format: ${skipped}")
         endif()
         if (NOT TIKI_EMBEDDED_NETWORK)
-            message(FATAL_ERROR "TIKI_EMBED_NETWORK: no network of format version ${TIKI_NETWORK_VERSION} in "
+            message(FATAL_ERROR "TIKI_EMBED_NETWORK: no network of format version ${TIKI_NETWORK_VERSION} or "
+                                "${TIKI_THREAT_NETWORK_VERSION} in "
                                 "models/. Add one, set TIKI_EMBED_NETWORK_FILE, or configure with "
                                 "-DTIKI_EMBED_NETWORK=OFF and set TIKI_EVALFILE when running.")
         endif()

@@ -10,34 +10,31 @@ A UCI chess engine in C (C23) with its own NNUE evaluation, for Linux, and Windo
 
 Not on a rating list yet. Gauntlets with one thread each, UHO openings.
 
+As of 29-Nov-26, Tiki is a little ahead of Eleanor 4.1 (3589, 80th on CCRL Blitz) and well ahead of Leorik 3.2.1.
 
-
-So, at bullet, currently (as of 8-Nov-26) Tiki is, very roughly, somewhere between Leorik (111-112 on CCRL Blitz) and Eleanor (75 on CCRL Blitz).
-
-| Opponent     | Time control (s)           | Build and network                  | Games | Score | Elo      |
-| ------------ | -------------------------- | ---------------------------------- | ----- | ----- | -------- |
-| Leorik 3.2.1 | 8+0.08                     | 8 Nov 2026, `tiki-2026-11-08.nnue` | 300   | 62.7% | +90 ± 28 |
-| Leorik 3.2.1 | 90+0.75 (about CCRL Blitz) | 8 Nov 2026, `tiki-2026-11-08.nnue` | 60    | 60.0% | +70 ± 49 |
-| Eleanor 4.1  | 8+0.08                     | 8 Nov 2026, `tiki-2026-11-08.nnue` | 300   | 46.5% | -24 ± 22 |
+| Opponent     | Time control (s) | Build and network                   | Games | Score | Elo       |
+| ------------ | ---------------- | ----------------------------------- | ----- | ----- | --------- |
+| Eleanor 4.1  | 40+0.4           | 29 Nov 2026, `tiki-2026-11-29.nnue` | 300   | 55.5% | +38 ± 23  |
+| Leorik 3.2.1 | 40+0.4           | 29 Nov 2026, `tiki-2026-11-29.nnue` | 300   | 71.2% | +157 ± 21 |
 
 ## Network
 
 ```text
-HalfKAv2_hm (22528) -> 512 x 2 -> pairwise products (256 x 2) -> [16 -> CReLU -> 1] x 32 layer stacks
+HalfKAv2_hm (22528) + threats (59808, to 256 of the 768) -> 768 x 2 -> pairwise products (384 x 2) -> [16 -> CReLU, SqrCReLU -> 32 -> CReLU, SqrCReLU -> 1] x 32 layer stacks
 ```
 
-The accumulator's halves are multiplied pairwise into 512 inputs for a small hidden layer, one of 32 layer stacks chosen by the number of pieces and which sides have a queen. Trained with tiki's own PyTorch trainer on 1.95B positions from Lichess games between players rated 2000+, labelled with Lichess's Stockfish evaluations and the game results. There's no hand-crafted evaluation. See
+The accumulator's halves are multiplied pairwise into 768 inputs for two small hidden layers (the same shape as Stockfish's after its first), one of 32 layer stacks chosen by the number of pieces and which sides have a queen. Trained with tiki's own PyTorch trainer on 17B positions from public game data, including relabelled Lichess games between players rated 2000+, then fine-tuned with relabelled positions from tiki's own datagen (`tiki-2026-12-06.nnue`, +11.0 ± 6.0 Elo over the same fine-tune without them; `tiki-2026-12-14.nnue`, the same fine-tune with 11.7M of them instead of 6.6M, +14.2 ± 6.9 Elo over 12-06; `tiki-2026-12-20.nnue`, fine-tuned on 20M of them alone, +31.1 ± 10.3 Elo over 12-14). The current network, `tiki-2026-12-29.nnue`, adds threat features (which piece attacks which) and was trained from scratch on 20B positions, then fine-tuned on 39M from datagen. There's no hand-crafted evaluation. See
 [docs/nnue.md](docs/nnue.md).
 
 ## Features
 
 - **Search:** PVS with aspiration windows, a staged move picker, history, capture and continuation histories,
-  correction history, null move, futility, late move and SEE pruning, late move reductions, singular
+  correction history, null move, ProbCut, futility, late move and SEE pruning, late move reductions, singular
   extensions, and a shared bucketed transposition table with Lazy SMP.
 - **Tablebases:** Syzygy probing in the search and at the root (through Fathom).
 - **Evaluation:** NNUE with incremental, lazy accumulator updates, a refresh cache per king square, and SIMD
   code for each CPU level (SSE2 to AVX-512 VNNI).
-- **Time management:** soft and hard limits, scaled by how stable the best move is.
+- **Time management:** soft and hard limits, scaled by how stable the best move is and its share of the nodes.
 - **Move generation:** bitboards with PEXT or magic lookups, tested against 6K+ perft positions.
 
 Details in [docs/engine.md](docs/engine.md).
@@ -76,8 +73,9 @@ Any UCI GUI or tester can run `tiki` (`tiki.exe`) directly.
 | Command                                      |                                                                                        |
 | -------------------------------------------- | -------------------------------------------------------------------------------------- |
 | `tiki bench [depth]`                         | fixed benchmark: node count (a signature of the search and network) and speed          |
-| `tiki datagen <file> [games] [depth] [seed]` | self-play training data: the trainer's binary format for a `.bin` file, text otherwise |
+| `tiki datagen <file> [games] [depth] [seed]` | self-play training data: the trainer's binary format for a `.bin` file, text otherwise; options `--book`, `--random`, `--max-open`, `--max-nodes`, `--hard`, `--progress` ([training/README.md](training/README.md#self-play-tiki-datagen)) |
 | `tiki nnue-eval <net> <fen>`                 | a network's evaluation of a position                                                   |
+| `tiki quiet [depth]`                         | datagen's quiet test for FENs on stdin: `1` (quiet) or `0` per line, default depth 4    |
 
 ## Documentation
 
@@ -87,18 +85,20 @@ Any UCI GUI or tester can run `tiki` (`tiki.exe`) directly.
 | [docs/building.md](docs/building.md)   | build options, Windows, OpenBench's `make`, releases                                     |
 | [docs/testing.md](docs/testing.md)     | bench, SPRTs and gauntlets, OpenBench and SPSA tuning                                    |
 | [docs/nnue.md](docs/nnue.md)           | the network, its data and training (details in [training/README.md](training/README.md)) |
-| [docs/roadmap.md](docs/roadmap.md)     | what's next                                                                              |
 | [scripts/README.md](scripts/README.md) | the build, match and packaging scripts                                                   |
 
 ## Credits
 
 - Maksim Korzh's Chess Engine in C (YouTube series), learning how Chess engines are built and core concepts.
-- The [Lichess open database](https://database.lichess.org/) (CC0): the games and their Stockfish evaluations that
-  tiki's network is initially trained on.
+- The [Lichess open database](https://database.lichess.org/) (CC0): games that tiki's network is initially
+  trained on.
 - [Fathom](https://github.com/jdart1/Fathom) (MIT licence) by Ronald de Man and Jon Dart, for probing
   Syzygy tablebases (`engine/third_party/fathom`).
 - [Leorik](https://github.com/lithander/Leorik) by Thomas Jahn: a reference to how a modern engine is structured
   and written, studied not copied, different search and evaluation, and a benchmark opponent for tiki.
+- [Stockfish](https://github.com/official-stockfish/Stockfish) by the Stockfish developers: a reference for search and
+  time management ideas, the network's layers and threat features and the CPU build levels, its code studied not copied,
+  and the source of the bench positions and of opening books tiki is tested with.
 
 ## Licence
 

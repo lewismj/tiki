@@ -15,6 +15,7 @@ import torch
 
 from .binary import PAD
 from .features import BLACK, KING, PIECE_SQUARES, WHITE, active_features, bucket_of_features, output_bucket, parse_fen
+from .threats import batch_threats, perspective_threats
 
 
 def parse_line(line):
@@ -73,8 +74,9 @@ def perspective_features(pieces, perspective):
     return index[valid].long(), (torch.cumsum(counts, 0) - counts).long()
 
 
-def batch_tensors(records, device="cpu"):
-    """collate's tensors, on 'device', for a batch of binary.RECORD records."""
+def batch_tensors(records, device="cpu", threats=False):
+    """collate's tensors, on 'device', for a batch of binary.RECORD records. With 'threats' (a threat model), an
+    eighth: the threat features, (stm indices, stm offsets, nstm indices, nstm offsets), the model's 'threats'."""
     def tensor(array):
         return torch.from_numpy(np.ascontiguousarray(array)).to(device)
 
@@ -89,7 +91,13 @@ def batch_tensors(records, device="cpu"):
     bucket = output_bucket(valid.sum(dim=1), stm_queen.long(), nstm_queen.long()).long()
     score = tensor(records["score"]).float()
     result = tensor(records["result"]).float() / 2
-    return stm_indices, stm_offsets, nstm_indices, nstm_offsets, bucket, score, result
+    if not threats:
+        return stm_indices, stm_offsets, nstm_indices, nstm_offsets, bucket, score, result
+    found = batch_threats(pieces)
+    stm_threats = perspective_threats(pieces, side, found)
+    nstm_threats = perspective_threats(pieces, side ^ 1, found)
+    return (stm_indices, stm_offsets, nstm_indices, nstm_offsets, bucket, score, result,
+            (*stm_threats, *nstm_threats))
 
 
 VALIDATION_BLOCK = 4096

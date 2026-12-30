@@ -223,7 +223,8 @@ void test_qsearch_saves_to_tt() {
     tt_info_t info;
     TEST_ASSERT_TRUE(tt_read(board.hash, 0, &info));
     TEST_ASSERT_EQUAL_INT(0, info.depth);
-    TEST_ASSERT_EQUAL_INT(tt_exact, info.type);
+    /* Below beta: an upper bound (qsearch saves a lower bound at or above beta, otherwise an upper one). */
+    TEST_ASSERT_EQUAL_INT(tt_alpha, info.type);
     TEST_ASSERT_EQUAL_INT(score, info.score);
     TEST_ASSERT_TRUE(info.eval != TT_EVAL_NONE);
     TEST_ASSERT_EQUAL_UINT32(encode_move(e4, d5, P, 0, 1, 0, 0, 0, 0), info.move);
@@ -304,7 +305,10 @@ void test_search_stores_exact_root() {
     TEST_ASSERT_TRUE(tt_load(board.hash, &data));
     TEST_ASSERT_EQUAL_INT(tt_exact, tt_data_type(data));
     TEST_ASSERT_EQUAL_UINT32(search_state.pv_table[0][0], tt_data_move(data));
-    TEST_ASSERT_EQUAL_INT(score, tt_probe(board.hash, 3, 0, -INF, INF, &tt_move));
+    /* Saved at the node's depth when its search ended: a ply less once alpha was raised above depth 2. */
+    const int saved_depth = tt_data_depth(data);
+    TEST_ASSERT_TRUE(saved_depth == 3 || saved_depth == 2);
+    TEST_ASSERT_EQUAL_INT(score, tt_probe(board.hash, saved_depth, 0, -INF, INF, &tt_move));
 }
 
 void test_search_mate_score_with_warm_tt() {

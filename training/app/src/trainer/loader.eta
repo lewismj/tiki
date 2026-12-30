@@ -1,0 +1,112 @@
+;;; trainer/loader.eta -- The training positions, endlessly, in batches: an
+;;; actor reads the ranges of a pass into one buffer, already shuffled, while
+;;; it gives out batches of the other.
+;;;
+;;; Positions keep their place in a file for a few thousand at a time, so the
+;;; buffer must be large for a batch to mix many games.
+
+(module trainer.loader
+  (import std.core std.collections std.math std.actor std.torch std.random common.core.text trainer.records)
+  (export aside start-loader next-rows! validation-reader)
+  (begin
+
+    (define patience-ms 900000)
+
+    ;; What `f` gives for `args`, worked out by an actor of its own. An actor's heap
+    ;; never gets smaller, and the collector goes through all of it several
+    ;; times in a batch: so whatever needs long lists is done aside, and only
+    ;; its tensors come back. Tensors can go there as arguments only, not in `f`.
+    (defun aside (f . args)
+      (let ((owner (self)))
+        (send (spawn (lambda () (let ((r (catch (list 'aside (apply f (receive-match (lambda (m) #t))))))) (send owner (if (and (pair? r) (eq? 'aside (car r))) r (list 'aside-failed (error-text r)))))))
+          args)
+        (let ((m (receive-match (lambda (m) (and (pair? m) (if (member (car m) '(aside aside-failed)) #t #f))))))
+          (if (eq? 'aside (car m)) (cadr m) (error (cadr m))))))
+
+    ;; Batches asked for ahead of the one in use.
+    (define ahead 8)
+
+    ;; A source of batches of `batch` rows (trainer/records.eta), in an order
+    ;; that `seed` gives; a pass over the data ends with a short batch if need
+    ;; be.
+    (defun start-loader (data buffer batch seed)
+      (let* ((owner (self)) (loader (spawn (lambda () (let ((r (catch (begin (serve owner (receive-match (lambda (m) #t)) (* batch (quotient (+ (max buffer batch) batch -1) batch)) batch (random:new seed)) 'done)))) (unless (eq? r 'done) (send owner (list 'failed (error-text r)))))))))
+        (send loader data)
+        (for-each (lambda (i) (send loader 'more)) (iota ahead))
+        ;; #(actor batch-in-use)
+        (vector loader #f)))
+
+    ;; The next batch, valid until the next call.
+    (defun next-rows! (l)
+      (let ((m (receive-after patience-ms)))
+        (cond ((not m) (error "no training data has been read for a quarter of an hour"))
+          ((eq? 'failed (car m)) (error (string-append "reading the training data: " (cadr m)))))
+        (send (vector-ref l 0) 'more)
+        (when (vector-ref l 1) (tensor-free! (vector-ref l 1)))
+        (vector-set! l 1 (cadr m))
+        (cadr m)))
+
+    ;; Batches come from one buffer of `size` positions while the other is
+    ;; filled, a little for each batch. The two, and the order for a full one,
+    ;; are kept for the whole run: actors change threads, and memory this
+    ;; large goes back to the system only on the thread that asked for it.
+    (defun serve (owner data size batch g)
+      (let ((order (randperm size g)) (source (vector '() 0)))
+        (let loop ((now (begin-buffer! (zeros (list size record-words) 'int32) source data size order g)) (spare (zeros (list size record-words) 'int32)))
+          (fill-to! now source data (buffer-size now))
+          (let* ((n (buffer-size now)) (batches (quotient (+ n batch -1) batch)) (next (begin-buffer! spare source data size order g)))
+            (let give ((i 0))
+              (when (< i batches)
+                (receive-match (lambda (m) #t))
+                ;; Sent as a copy.
+                (let ((rows (narrow (vector-ref now 0) 0 (* i batch) (min batch (- n (* i batch))))))
+                  (send owner (list 'batch rows))
+                  (tensor-free! rows))
+                (fill-to! next source data (quotient (* (buffer-size next) (+ i 1)) batches))
+                (give (+ i 1))))
+            (loop next (vector-ref now 0))))))
+
+    ;; #(rows size filled place): `place` gives (from count)'s random places.
+    (defun begin-buffer! (rows source data size order g)
+      (when (null? (vector-ref source 0))
+        (let ((ranges (pass-order data g)))
+          (vector-set! source 0 ranges)
+          (vector-set! source 1 (foldl (lambda (n r) (+ n (range-size r))) 0 ranges))))
+      (let ((n (min size (vector-ref source 1))))
+        (vector-set! source 1 (- (vector-ref source 1) n))
+        (vector rows n 0
+          (if (< n size)
+            ;; The end of a pass.
+            (let ((places (randperm n g))) (lambda (from count) (tclone (narrow places 0 from count))))
+            ;; The kept order, sent through another one-to-one step each time.
+            (let ((a (coprime-to n g)) (b (random:integer! g n))) (lambda (from count) (tremainder (t+ (t* (narrow order 0 from count) a) b) n)))))))
+    (defun buffer-size (buffer) (vector-ref buffer 1))
+    (defun coprime-to (n g) (let ((a (+ 1 (random:integer! g n)))) (if (= 1 (gcd a n)) a (coprime-to n g))))
+
+    ;; Read ranges into `buffer` until it has `wanted` positions, each put
+    ;; straight in its random place. What does not fit is left for the next.
+    (defun fill-to! (buffer source data wanted)
+      (when (< (vector-ref buffer 2) wanted)
+        (let* ((at (vector-ref buffer 2)) (ranges (vector-ref source 0)) (r (car ranges)) (n (min (range-size r) (- (buffer-size buffer) at))) (middle (+ (cadr r) n))
+               (rows (read-range data (list (car r) (cadr r) middle))) (places ((vector-ref buffer 3) at n)))
+          (index-put! (vector-ref buffer 0) places rows)
+          (tensor-free! rows)
+          (tensor-free! places)
+          (vector-set! source 0 (if (< n (range-size r)) (cons (list (car r) middle (caddr r)) (cdr ranges)) (cdr ranges)))
+          (vector-set! buffer 2 (+ at n))
+          (fill-to! buffer source data wanted))))
+
+    ;; --- validation ----------------------------------------------------
+
+    ;; A procedure that gives the batches of `ranges` in order, then #f.
+    (defun validation-reader (data ranges batch)
+      (let ((next 0) (count (car (shape ranges))) (left #f))
+        (lambda ()
+          (let loop ()
+            (let ((n (if left (car (shape left)) 0)))
+              (cond ((>= n batch) (let ((rows (narrow left 0 0 batch))) (set! left (if (= n batch) #f (narrow left 0 batch (- n batch)))) rows))
+                ((= next count) (let ((rows left)) (set! left #f) rows))
+                (else
+                 (set! left (let ((rows (read-range data (to-list (index ranges (list next)))))) (if left (cat (list left rows) 0) rows)))
+                 (set! next (+ next 1))
+                 (loop))))))))))

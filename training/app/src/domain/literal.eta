@@ -1,0 +1,42 @@
+;;; domain/literal.eta -- Reads a Python literal, as the trainer writes its
+;;; options at the start of train.log: {'data': ['/mnt/f/x'], 'epochs': 10,
+;;; 'resume': None, 'threats': True}. A dict is an alist with string keys, a
+;;; list (or tuple) a list; None and False are #f.
+
+(module domain.literal
+  (import std.core std.collections std.regex)
+  (export read-literal)
+  (begin
+
+    (define token "\\s*('(?:[^'\\\\]|\\\\.)*'|\"(?:[^\"\\\\]|\\\\.)*\"|[\\[\\](){},:]|[^\\s\\[\\](){},:'\"]+)")
+
+    (defun tokens (text) (map (lambda (m) (regex:replace "^\\s+" (if (string? m) m (if (pair? m) (car m) (regex-match-text m))) "")) (regex:find-all token text)))
+
+    ;; Fails if the text is not one whole literal.
+    (defun read-literal (text)
+      (let ((r (value (tokens text)))) (if (null? (cdr r)) (car r) (error "more after the literal"))))
+
+    (defun need (ts) (when (null? ts) (error "the literal is cut short")) (car ts))
+
+    ;; Each returns (what-was-read . the tokens left).
+    (defun value (ts)
+      (let ((t (need ts)))
+        (cond ((string=? t "{") (items (cdr ts) "}" pair-of '()))
+          ((string=? t "[") (items (cdr ts) "]" value '()))
+          ((string=? t "(") (items (cdr ts) ")" value '()))
+          ((member t '("None" "False")) (cons #f (cdr ts)))
+          ((string=? t "True") (cons #t (cdr ts)))
+          ((regex:search "^['\"]" t) (cons (regex:replace-fn "\\\\(.)" (substring t 1 (- (string-length t) 1)) (lambda (m) (regex-match-group m 1))) (cdr ts)))
+          ((string->number t) (cons (string->number t) (cdr ts)))
+          (else (error (string-append "not a literal: " t))))))
+
+    (defun pair-of (ts)
+      (let ((key (value ts)))
+        (unless (string=? ":" (need (cdr key))) (error "a dict needs a colon after each key"))
+        (let ((v (value (cdr (cdr key))))) (cons (cons (car key) (car v)) (cdr v)))))
+
+    (defun items (ts end one acc)
+      (let ((t (need ts)))
+        (cond ((string=? t end) (cons (reverse acc) (cdr ts)))
+          ((string=? t ",") (items (cdr ts) end one acc))
+          (else (let ((r (one ts))) (items (cdr r) end one (cons (car r) acc)))))))))
