@@ -70,7 +70,7 @@ From the clock (less `Move Overhead`) and the increment, a base time per move: w
 increment (`movestogo n` divides by n instead of 20). Two limits:
 
 - **Hard:** 250% of the base, never more than half of what's left. The search stops wherever it is.
-- **Soft:** 60% of the base, checked after each depth: no new depth once it has passed. From depth 5 it's
+- **Soft:** 90% of the base, checked after each depth: no new depth once it has passed. From depth 5 it's
   scaled by how settled the search is (never past the hard limit):
   - the best move's stability: ×2.5 when it has just changed, down to ×0.75 after four unchanged depths;
   - the best move's share of the root's nodes: ×0.675 when it took them all, up to ×2.0 when it took few.

@@ -23,8 +23,12 @@ As of 29-Nov-26, Tiki is a little ahead of Eleanor 4.1 (3589, 80th on CCRL Blitz
 HalfKAv2_hm (22528) + threats (59808, to 256 of the 768) -> 768 x 2 -> pairwise products (384 x 2) -> [16 -> CReLU, SqrCReLU -> 32 -> CReLU, SqrCReLU -> 1] x 32 layer stacks
 ```
 
-The accumulator's halves are multiplied pairwise into 768 inputs for two small hidden layers (the same shape as Stockfish's after its first), one of 32 layer stacks chosen by the number of pieces and which sides have a queen. Trained with tiki's own PyTorch trainer on 17B positions from public game data, including relabelled Lichess games between players rated 2000+, then fine-tuned with relabelled positions from tiki's own datagen (`tiki-2026-12-06.nnue`, +11.0 ± 6.0 Elo over the same fine-tune without them; `tiki-2026-12-14.nnue`, the same fine-tune with 11.7M of them instead of 6.6M, +14.2 ± 6.9 Elo over 12-06; `tiki-2026-12-20.nnue`, fine-tuned on 20M of them alone, +31.1 ± 10.3 Elo over 12-14). The current network, `tiki-2026-12-29.nnue`, adds threat features (which piece attacks which) and was trained from scratch on 20B positions, then fine-tuned on 39M from datagen. There's no hand-crafted evaluation. See
-[docs/nnue.md](docs/nnue.md).
+The accumulator's halves are multiplied pairwise into 768 inputs for two small hidden layers (the same shape as Stockfish's after its first), one of 32 layer stacks chosen by the number of pieces and which sides have a queen. Trained with tiki's own PyTorch trainer on 17B positions from public game data, including relabelled Lichess games between players rated 2000+, then fine-tuned with relabelled positions from tiki's own datagen (`tiki-2026-12-06.nnue`, +11.0 ± 6.0 Elo over the same fine-tune without them; `tiki-2026-12-14.nnue`, the same fine-tune with 11.7M of them instead of 6.6M, +14.2 ± 6.9 Elo over 12-06; `tiki-2026-12-20.nnue`, fine-tuned on 20M of them alone, +31.1 ± 10.3 Elo over 12-14). The current network, `tiki-2026-12-29.nnue`, adds threat features (which piece attacks which) and was trained from scratch on 20B positions, then fine-tuned on 39M from datagen. There's no hand-crafted evaluation.
+
+Threat features are a well-known idea, and this is tiki's own implementation of it. The inputs are the same as in
+other engines, but the network uses them differently: in Stockfish 19, for example, each one feeds the whole accumulator
+(1024 wide), here only 256 of its 768 values, which makes them cheaper to update and their weights a quarter of the
+size. Tiki also has no pawn-pair inputs. See [docs/nnue.md](docs/nnue.md#threat-features).
 
 ## Features
 

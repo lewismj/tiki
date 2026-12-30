@@ -298,7 +298,12 @@ int16 accumulator, updated a move at a time from each move's threat changes (fou
 through their squares when an evaluation first needs them), and adds it to the piece features' accumulator,
 saturating, as the pairwise inputs are read. Everything after that is the same as in version 9.
 
-They cost about a fifth of the nodes per second (0.79 of `tiki-2026-12-20.nnue`'s on x86-64-vnni512, `bench 14`). The
+Threat features are a well-known idea, and this is tiki's own implementation of it. The inputs are the same as in
+other engines, but a threat's row covers only a third of the accumulator rather than all of it. The narrower row makes a
+changed threat cheaper to add or subtract and the weights smaller in the cache (15.3 MB); the other 256 pairs see only
+the pieces. Pawns attacking or defending pawns aren't among the threats: the network has those from the piece features.
+
+Tiki's threat features cost about a fifth of the nodes per second (0.79 of `tiki-2026-12-20.nnue`'s on x86-64-vnni512, `bench 14`). The
 `x86-64-avx512icl` build finds the threat changes faster and is about 6% quicker with this network than vnni512.
 
 The engine side is `engine/core/src/nnue/` (`nnue.h` defines the features, quantisation and file format), the
