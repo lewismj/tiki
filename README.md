@@ -105,6 +105,9 @@ Any UCI GUI or tester can run `tiki` (`tiki.exe`) directly.
   and the source of the bench positions and of opening books tiki is tested with. Tiki's design differs where speed
   matters: Currently, for example, its threat features feed only 256 of the accumulator's 768 values, a part that planned pawn
   lever features will share, to limit the cost in nodes per second. Some work on-going re: using a 'big tiki' NNUE and distilling into a 'little tiki' net.
+- [87flowers](https://87flowers.com/) for the blog post on
+  [calculating threat features efficiently with SIMD](https://87flowers.com/threat-geometry/): tiki finds each move's
+  threat changes with this technique, the board seen as rays from the changed square.
 
 ## Licence
 
